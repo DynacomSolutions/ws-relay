@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ws-relay
+description: Lightweight native Rust WebSocket and HTTP relay for zero-downtime backend rollouts
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -1,0 +1,459 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http::header::{CONTENT_TYPE, HOST, SEC_WEBSOCKET_PROTOCOL};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Request as WsServerRequest, Response as WsServerResponse,
+};
+
+use ws_relay::config::{Config, RuntimeConfig};
+use ws_relay::serve;
+
+struct MockWsUpstream {
+    shutdown_tx: oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl MockWsUpstream {
+    async fn start(
+        addr: SocketAddr,
+        tag: &'static str,
+        received_tx: mpsc::UnboundedSender<(String, Option<String>, String)>,
+    ) -> Self {
+        let listener = TcpListener::bind(addr)
+            .await
+            .expect("bind mock ws upstream");
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut shutdown_rx => {}
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        return;
+                    };
+                    let mut captured_uri = String::new();
+                    let mut captured_proto: Option<String> = None;
+
+                    let ws = accept_hdr_async(
+                        stream,
+                        |req: &WsServerRequest, mut resp: WsServerResponse| {
+                            captured_uri = req.uri().to_string();
+                            if let Some(proto) = req.headers().get(SEC_WEBSOCKET_PROTOCOL) {
+                                captured_proto = proto.to_str().ok().map(ToString::to_string);
+                                resp.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, proto.clone());
+                            }
+                            Ok(resp)
+                        },
+                    )
+                    .await
+                    .expect("accept upstream ws");
+
+                    let (mut write, mut read) = ws.split();
+                    loop {
+                        tokio::select! {
+                            _ = &mut shutdown_rx => {
+                                let _ = write.send(Message::Close(None)).await;
+                                break;
+                            }
+                            item = read.next() => {
+                                match item {
+                                    Some(Ok(Message::Text(text))) => {
+                                        let _ = received_tx.send((
+                                            captured_uri.clone(),
+                                            captured_proto.clone(),
+                                            text.to_string(),
+                                        ));
+                                        let reply = format!("{tag}:{text}");
+                                        if write.send(Message::Text(reply.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Ok(Message::Ping(p))) => {
+                                        let _ = write.send(Message::Pong(p)).await;
+                                    }
+                                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            shutdown_tx,
+            handle,
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown_tx.send(());
+        let _ = self.handle.await;
+    }
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
+    let stream = TcpStream::connect(addr).await.expect("connect relay");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(HOST, addr.to_string())
+        .body(Full::new(Bytes::new()))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+#[tokio::test]
+async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
+    // Reserve a port for upstream A and later reuse it for upstream B.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let (rx_a_tx, mut rx_a_rx) = mpsc::unbounded_channel();
+    let upstream_a = MockWsUpstream::start(upstream_addr, "A", rx_a_tx).await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec!["json:type=subscribe".to_string()],
+        unrecord_match: vec!["json:type=unsubscribe".to_string()],
+        record_key_field: Some("channel".to_string()),
+        max_recorded_frames: 32,
+        max_buffer_frames: 256,
+        max_buffer_bytes: 1_048_576,
+        reconnect_initial_ms: 20,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    // Open one downstream WebSocket client with path, query string, and subprotocol.
+    let mut ws_req = format!("ws://{relay_addr}/ws/stream?token=xyz")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert(SEC_WEBSOCKET_PROTOCOL, "v1".parse().unwrap());
+    let (mut client_ws, resp) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("client connect to relay");
+    assert_eq!(
+        resp.headers()
+            .get(SEC_WEBSOCKET_PROTOCOL)
+            .and_then(|v| v.to_str().ok()),
+        Some("v1")
+    );
+
+    // Send subscribe frame and verify upstream A receives it and replies.
+    let sub_frame = r#"{"type":"subscribe","channel":"events"}"#;
+    client_ws
+        .send(Message::Text(sub_frame.into()))
+        .await
+        .expect("send subscribe");
+
+    let (uri_a, proto_a, msg_a) = tokio::time::timeout(Duration::from_secs(2), rx_a_rx.recv())
+        .await
+        .expect("upstream A receive timeout")
+        .expect("upstream A message");
+    assert_eq!(uri_a, "/ws/stream?token=xyz");
+    assert_eq!(proto_a.as_deref(), Some("v1"));
+    assert_eq!(msg_a, sub_frame);
+
+    let reply_a = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("client receive timeout")
+        .expect("stream item")
+        .expect("ws message");
+    assert_eq!(reply_a, Message::Text(format!("A:{sub_frame}").into()));
+
+    // Stop upstream A cleanly while keeping the downstream client socket open.
+    upstream_a.stop().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Send a client frame while upstream is down (must be buffered by ws-relay).
+    let buffered_frame = r#"{"type":"msg","seq":1}"#;
+    client_ws
+        .send(Message::Text(buffered_frame.into()))
+        .await
+        .expect("send buffered frame during outage");
+
+    // Start upstream B on the same address to simulate a new backend pod.
+    let (rx_b_tx, mut rx_b_rx) = mpsc::unbounded_channel();
+    let upstream_b = MockWsUpstream::start(upstream_addr, "B", rx_b_tx).await;
+
+    // Verify upstream B receives the replayed subscribe frame FIRST, then the buffered frame.
+    let (uri_b1, proto_b1, msg_b1) = tokio::time::timeout(Duration::from_secs(3), rx_b_rx.recv())
+        .await
+        .expect("upstream B replay timeout")
+        .expect("upstream B first message");
+    assert_eq!(uri_b1, "/ws/stream?token=xyz");
+    assert_eq!(proto_b1.as_deref(), Some("v1"));
+    assert_eq!(msg_b1, sub_frame);
+
+    let (_, _, msg_b2) = tokio::time::timeout(Duration::from_secs(3), rx_b_rx.recv())
+        .await
+        .expect("upstream B buffered timeout")
+        .expect("upstream B second message");
+    assert_eq!(msg_b2, buffered_frame);
+
+    // Send another frame after switchover over the exact same WebSocket.
+    let post_frame = r#"{"type":"msg","seq":2}"#;
+    client_ws
+        .send(Message::Text(post_frame.into()))
+        .await
+        .expect("send post-handover frame");
+
+    let (_, _, msg_b3) = tokio::time::timeout(Duration::from_secs(2), rx_b_rx.recv())
+        .await
+        .expect("upstream B post-handover timeout")
+        .expect("upstream B third message");
+    assert_eq!(msg_b3, post_frame);
+
+    // Verify client receives all three replies from upstream B with zero close events.
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .expect("client receive from B timeout")
+            .expect("client stream open")
+            .expect("no ws error");
+        assert!(
+            !matches!(frame, Message::Close(_)),
+            "unexpected close frame during handover: {frame:?}"
+        );
+        replies.push(frame);
+    }
+    assert_eq!(
+        replies,
+        vec![
+            Message::Text(format!("B:{sub_frame}").into()),
+            Message::Text(format!("B:{buffered_frame}").into()),
+            Message::Text(format!("B:{post_frame}").into()),
+        ]
+    );
+
+    // Check Prometheus metrics confirm 1 seamless handover and 0 failures.
+    let (status, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        metrics_body.contains("ws_relay_seamless_handovers_total 1"),
+        "metrics missing seamless handover count:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_failed_handovers_total 0"),
+        "metrics reported failed handover:\n{metrics_body}"
+    );
+
+    let _ = client_ws.close(None).await;
+    upstream_b.stop().await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn http_sse_streaming_and_health_endpoints_work() {
+    // Start a mock HTTP + SSE upstream server.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let (sse_release_tx, sse_release_rx) = oneshot::channel::<()>();
+    let sse_release_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(sse_release_rx)));
+
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            let release_rx = std::sync::Arc::clone(&sse_release_rx);
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let release_rx = std::sync::Arc::clone(&release_rx);
+                    async move {
+                        if req.uri().path() == "/events" {
+                            let rx_opt = release_rx.lock().await.take();
+                            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(4);
+                            tokio::spawn(async move {
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b"data: first\n\n"))))
+                                    .await;
+                                if let Some(wait) = rx_opt {
+                                    let _ = wait.await;
+                                }
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b"data: second\n\n"))))
+                                    .await;
+                            });
+                            let stream = tokio_stream_from_mpsc(rx);
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(http_body_util::BodyExt::boxed(StreamBody::new(stream)))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        } else {
+                            let body = format!("echo:{}", req.uri());
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .body(
+                                    Full::new(Bytes::from(body))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 1_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    // Check /healthz and /readyz.
+    let (health_status, health_body) = http_get(relay_addr, "/healthz").await;
+    assert_eq!(health_status, StatusCode::OK);
+    assert_eq!(health_body, "ok\n");
+
+    let (ready_status, ready_body) = http_get(relay_addr, "/readyz").await;
+    assert_eq!(ready_status, StatusCode::OK);
+    assert_eq!(ready_body, "ready\n");
+
+    // Check normal HTTP pass-through.
+    let (echo_status, echo_body) = http_get(relay_addr, "/api/hello?a=1").await;
+    assert_eq!(echo_status, StatusCode::OK);
+    assert_eq!(echo_body, "echo:/api/hello?a=1");
+
+    // Check streaming SSE pass-through (first chunk arrives BEFORE upstream closes).
+    let stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri("/events")
+        .header(HOST, relay_addr.to_string())
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut sse_resp = sender.send_request(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), sse_resp.body_mut().frame())
+        .await
+        .expect("first SSE chunk must arrive without buffering")
+        .expect("chunk present")
+        .expect("chunk ok")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(first_chunk, Bytes::from_static(b"data: first\n\n"));
+
+    // Release second SSE chunk and verify it arrives.
+    let _ = sse_release_tx.send(());
+    let second_chunk = tokio::time::timeout(Duration::from_secs(2), sse_resp.body_mut().frame())
+        .await
+        .expect("second SSE chunk timeout")
+        .expect("chunk present")
+        .expect("chunk ok")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(second_chunk, Bytes::from_static(b"data: second\n\n"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    upstream_task.abort();
+}
+
+struct MpscFrameStream(mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>);
+
+fn tokio_stream_from_mpsc(
+    rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
+) -> MpscFrameStream {
+    MpscFrameStream(rx)
+}
+
+impl futures_util::Stream for MpscFrameStream {
+    type Item = Result<Frame<Bytes>, hyper::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}

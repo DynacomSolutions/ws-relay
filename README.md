@@ -1,0 +1,97 @@
+# ws-relay
+
+`ws-relay` is a lightweight native Rust WebSocket and HTTP relay for zero-downtime backend rollouts.
+
+## Overview
+
+When a backend pod restarts during a deployment, open WebSocket connections usually drop. `ws-relay` sits in front of the backend service and holds downstream browser WebSocket connections open during upstream restarts.
+
+Key features:
+
+- **Zero-drop WebSocket handover:** Keeps the downstream WebSocket open when the upstream closes, buffers client frames in a bounded queue, reconnects with exponential backoff, replays recorded subscribe frames, and flushes buffered frames.
+- **Generic subscribe recorder:** Supports prefix and JSON field matchers (`--record-match`, `--unrecord-match`, `--record-key-field`) with no application-specific logic.
+- **Streaming HTTP and SSE pass-through:** Proxies HTTP/1.1 and Server-Sent Events without buffering responses, with connect-failure retries for idempotent methods.
+- **Production endpoints:** Exposes `/healthz`, `/readyz` (real upstream reachability check), and Prometheus `/metrics`.
+- **Clean SIGTERM drain:** Stops accepting new connections, marks `/readyz` unavailable, and closes active connections cleanly without fixed sleep timers.
+- **Small footprint:** Static Rust binary built with LTO and symbol stripping, targeting under 20 MiB RSS per replica.
+
+## Quick start
+
+Run `ws-relay` locally against an upstream HTTP and WebSocket server:
+
+```bash
+cargo run -- \
+  --listen 0.0.0.0:8080 \
+  --upstream http://127.0.0.1:3000 \
+  --record-match 'json:type=subscribe' \
+  --unrecord-match 'json:type=unsubscribe' \
+  --record-key-field channel
+```
+
+## Configuration
+
+Every CLI flag also accepts an environment variable:
+
+| Flag | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--listen` | `WS_RELAY_LISTEN` | `0.0.0.0:8080` | Bind address for incoming traffic |
+| `--upstream` | `WS_RELAY_UPSTREAM` | required | Upstream HTTP base URL |
+| `--record-match` | `WS_RELAY_RECORD_MATCH` | empty | Comma-separated or repeated subscribe frame matchers |
+| `--unrecord-match` | `WS_RELAY_UNRECORD_MATCH` | empty | Comma-separated or repeated unsubscribe frame matchers |
+| `--record-key-field` | `WS_RELAY_RECORD_KEY_FIELD` | unset | Optional JSON dot-path key for matching subscribe and unsubscribe frames |
+| `--max-recorded-frames` | `WS_RELAY_MAX_RECORDED_FRAMES` | `256` | Maximum recorded subscribe frames per WebSocket |
+| `--max-buffer-frames` | `WS_RELAY_MAX_BUFFER_FRAMES` | `256` | Maximum client frames buffered during handover |
+| `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover (1 MiB) |
+| `--reconnect-initial-ms` | `WS_RELAY_RECONNECT_INITIAL_MS` | `25` | Initial reconnect backoff in milliseconds |
+| `--reconnect-max-ms` | `WS_RELAY_RECONNECT_MAX_MS` | `500` | Maximum reconnect backoff in milliseconds |
+| `--reconnect-timeout-ms` | `WS_RELAY_RECONNECT_TIMEOUT_MS` | `30000` | Maximum time to reconnect before closing downstream |
+| `--http-retry-attempts` | `WS_RELAY_HTTP_RETRY_ATTEMPTS` | `3` | Connect retry attempts for idempotent HTTP methods |
+| `--http-retry-delay-ms` | `WS_RELAY_HTTP_RETRY_DELAY_MS` | `50` | Initial retry delay for idempotent HTTP connect retries |
+| `--health-path` | `WS_RELAY_HEALTH_PATH` | `/healthz` | Liveness probe path |
+| `--ready-path` | `WS_RELAY_READY_PATH` | `/readyz` | Readiness probe path |
+| `--metrics-path` | `WS_RELAY_METRICS_PATH` | `/metrics` | Prometheus metrics path |
+| `--upstream-ready-path` | `WS_RELAY_UPSTREAM_READY_PATH` | unset | Optional upstream HTTP path probed by `/readyz` |
+
+### Frame matcher syntax
+
+- `prefix:<text>`: Matches text or binary frames starting with `<text>`.
+- `json:<dot.path>=<value>`: Parses text frames as JSON and compares the scalar value at `<dot.path>`.
+
+When `--record-key-field` is set, an unsubscribe frame clears only recorded frames with the same key value. When it is unset, an unsubscribe frame clears all recorded frames for that connection.
+
+## Metrics
+
+`GET /metrics` exposes Prometheus text metrics:
+
+- `ws_relay_active_websockets`
+- `ws_relay_websocket_connections_total`
+- `ws_relay_upstream_reconnects_total`
+- `ws_relay_seamless_handovers_total`
+- `ws_relay_failed_handovers_total`
+- `ws_relay_buffered_drops_total`
+- `ws_relay_http_requests_total`
+- `ws_relay_http_errors_total`
+
+## Kubernetes deployment
+
+A reusable Helm chart lives in `deploy/chart/`. Container images publish to `ghcr.io/dynacomsolutions/ws-relay`.
+
+```bash
+helm upgrade --install ws-relay deploy/chart \
+  --set upstream=http://my-backend:8080 \
+  --set "recordMatch[0]=json:type=subscribe" \
+  --set "unrecordMatch[0]=json:type=unsubscribe" \
+  --set recordKeyField=channel
+```
+
+## Development
+
+Run formatting, lint, tests, and Helm validation:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+helm lint deploy/chart
+helm template ws-relay deploy/chart >/dev/null
+```

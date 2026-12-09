@@ -1,0 +1,110 @@
+use std::fmt::Write;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+/// Lock-free Prometheus metrics for ws-relay.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    pub active_websockets: AtomicI64,
+    pub websocket_connections_total: AtomicU64,
+    pub upstream_reconnects_total: AtomicU64,
+    pub seamless_handovers_total: AtomicU64,
+    pub failed_handovers_total: AtomicU64,
+    pub buffered_drops_total: AtomicU64,
+    pub http_requests_total: AtomicU64,
+    pub http_errors_total: AtomicU64,
+}
+
+impl Metrics {
+    pub fn render_prometheus(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_active_websockets Current number of open downstream WebSocket connections."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_active_websockets gauge");
+        let _ = writeln!(
+            out,
+            "ws_relay_active_websockets {}",
+            self.active_websockets.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_websocket_connections_total Total accepted downstream WebSocket connections."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_websocket_connections_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_websocket_connections_total {}",
+            self.websocket_connections_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_upstream_reconnects_total Total upstream WebSocket reconnect attempts."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_upstream_reconnects_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_upstream_reconnects_total {}",
+            self.upstream_reconnects_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_seamless_handovers_total Total upstream handovers completed without dropping downstream."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_seamless_handovers_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_seamless_handovers_total {}",
+            self.seamless_handovers_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_failed_handovers_total Total upstream handovers that timed out."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_failed_handovers_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_failed_handovers_total {}",
+            self.failed_handovers_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_buffered_drops_total Total client frames dropped because the handover buffer was full."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_buffered_drops_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_buffered_drops_total {}",
+            self.buffered_drops_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_http_requests_total Total HTTP requests proxied to upstream."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_http_requests_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_http_requests_total {}",
+            self.http_requests_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_http_errors_total Total HTTP proxy requests that failed."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_http_errors_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_http_errors_total {}",
+            self.http_errors_total.load(Ordering::Relaxed)
+        );
+
+        out
+    }
+}

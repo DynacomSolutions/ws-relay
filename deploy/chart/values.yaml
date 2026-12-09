@@ -1,0 +1,108 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/dynacomsolutions/ws-relay
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+# Upstream HTTP base URL to proxy to.
+upstream: "http://backend:8080"
+
+# Generic subscribe/unsubscribe matchers (prefix:<text> or json:<dot.path>=<value>).
+recordMatch: []
+unrecordMatch: []
+recordKeyField: ""
+
+maxRecordedFrames: 256
+maxBufferFrames: 256
+maxBufferBytes: 1048576
+
+reconnectInitialMs: 25
+reconnectMaxMs: 500
+reconnectTimeoutMs: 30000
+
+httpRetryAttempts: 3
+httpRetryDelayMs: 50
+
+healthPath: "/healthz"
+readyPath: "/readyz"
+metricsPath: "/metrics"
+upstreamReadyPath: ""
+
+logLevel: "info"
+
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+minReadySeconds: 5
+terminationGracePeriodSeconds: 30
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+service:
+  type: ClusterIP
+  port: 8080
+
+metrics:
+  podAnnotations: true
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+livenessProbe:
+  initialDelaySeconds: 5
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  initialDelaySeconds: 2
+  periodSeconds: 5
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    memory: 64Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

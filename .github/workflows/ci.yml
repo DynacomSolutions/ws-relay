@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select:
+    name: Select affected checks
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      helm: ${{ steps.filter.outputs.helm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed paths
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.sha }}"
+          fi
+
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "helm=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+          RUST=false
+          HELM=false
+          while IFS= read -r path; do
+            case "$path" in
+              Cargo.toml|Cargo.lock|src/*|tests/*|Dockerfile|.github/workflows/ci.yml)
+                RUST=true
+                ;;
+            esac
+            case "$path" in
+              deploy/chart/*|.github/workflows/ci.yml)
+                HELM=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "rust=$RUST" >> "$GITHUB_OUTPUT"
+          echo "helm=$HELM" >> "$GITHUB_OUTPUT"
+
+  rust:
+    name: Rust fmt, clippy and tests
+    needs: select
+    if: needs.select.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+  helm:
+    name: Helm lint and template
+    needs: select
+    if: needs.select.outputs.helm == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint chart
+        run: helm lint deploy/chart
+
+      - name: Render chart
+        run: helm template ws-relay deploy/chart >/dev/null
+
+  gate:
+    name: CI gate
+    needs: [select, rust, helm]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required jobs
+        run: |
+          for result in "${{ needs.select.result }}" "${{ needs.rust.result }}" "${{ needs.helm.result }}"; do
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "CI job failed with status: $result"
+              exit 1
+            fi
+          done
+          echo "All selected CI checks passed."

@@ -1,0 +1,543 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http::header::{
+    CONNECTION, HeaderName, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
+    SEC_WEBSOCKET_PROTOCOL, SET_COOKIE, UPGRADE,
+};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{WebSocketStream, client_async};
+use tracing::{debug, info, warn};
+
+use crate::config::RuntimeConfig;
+use crate::metrics::Metrics;
+use crate::recorder::{FrameBuffer, FrameRecorder, ObserveOutcome};
+
+type ProxyBody = BoxBody<Bytes, hyper::Error>;
+type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+type UpstreamWs = WebSocketStream<TcpStream>;
+
+struct ActiveWsGuard {
+    metrics: Arc<Metrics>,
+}
+
+impl ActiveWsGuard {
+    fn new(metrics: Arc<Metrics>) -> Self {
+        metrics.active_websockets.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .websocket_connections_total
+            .fetch_add(1, Ordering::Relaxed);
+        Self { metrics }
+    }
+}
+
+impl Drop for ActiveWsGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .active_websockets
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct UpstreamConnectSpec {
+    socket_addr: String,
+    ws_uri: String,
+    forwarded_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+pub fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
+    let has_upgrade_ws = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    let has_connection_upgrade = req
+        .headers()
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        });
+
+    has_upgrade_ws && has_connection_upgrade
+}
+
+pub async fn handle_websocket_upgrade(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    config: Arc<RuntimeConfig>,
+    metrics: Arc<Metrics>,
+    shutdown: watch::Receiver<bool>,
+    drain_guard: mpsc::Sender<()>,
+) -> Response<ProxyBody> {
+    let Some(client_key) = req
+        .headers()
+        .get(SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+    else {
+        return text_response(StatusCode::BAD_REQUEST, "missing Sec-WebSocket-Key\n");
+    };
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let ws_uri = config.upstream.ws_uri(path_and_query);
+    let forwarded_headers = collect_forwarded_ws_headers(req.headers(), peer_addr);
+
+    let spec = UpstreamConnectSpec {
+        socket_addr: config.upstream.socket_addr_string(),
+        ws_uri,
+        forwarded_headers,
+    };
+
+    let (upstream_ws, upstream_resp) = match connect_initial_upstream(&spec, &config).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!(error = %err, upstream = %spec.ws_uri, "initial upstream websocket connect failed");
+            return text_response(StatusCode::BAD_GATEWAY, "upstream websocket unavailable\n");
+        }
+    };
+
+    let accept_key = derive_accept_key(client_key.as_bytes());
+    let mut resp_builder = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(UPGRADE, "websocket")
+        .header(CONNECTION, "Upgrade")
+        .header(SEC_WEBSOCKET_ACCEPT, accept_key);
+
+    if let Some(proto) = upstream_resp.headers().get(SEC_WEBSOCKET_PROTOCOL) {
+        resp_builder = resp_builder.header(SEC_WEBSOCKET_PROTOCOL, proto);
+    }
+    for cookie in upstream_resp.headers().get_all(SET_COOKIE) {
+        resp_builder = resp_builder.header(SET_COOKIE, cookie);
+    }
+
+    let response = match resp_builder.body(empty_body()) {
+        Ok(resp) => resp,
+        Err(err) => {
+            warn!(error = %err, "failed to build 101 websocket upgrade response");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upgrade response error\n",
+            );
+        }
+    };
+
+    let on_upgrade = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let _drain = drain_guard;
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let downstream_ws =
+                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
+                        .await;
+                run_relay_session(downstream_ws, upstream_ws, spec, config, metrics, shutdown)
+                    .await;
+            }
+            Err(err) => {
+                warn!(error = %err, "downstream websocket upgrade failed");
+            }
+        }
+    });
+
+    response
+}
+
+fn collect_forwarded_ws_headers(
+    headers: &http::HeaderMap,
+    peer_addr: SocketAddr,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = Vec::new();
+    let mut existing_xff: Option<String> = None;
+
+    for (name, value) in headers {
+        let lower = name.as_str();
+        if matches!(
+            lower,
+            "host"
+                | "connection"
+                | "upgrade"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-extensions"
+                | "sec-websocket-accept"
+                | "content-length"
+                | "transfer-encoding"
+                | "keep-alive"
+                | "proxy-connection"
+                | "te"
+                | "trailers"
+        ) {
+            continue;
+        }
+        if lower == "x-forwarded-for" {
+            if let Ok(s) = value.to_str() {
+                existing_xff = Some(s.to_string());
+            }
+            continue;
+        }
+        out.push((name.clone(), value.clone()));
+    }
+
+    let xff_val = match existing_xff {
+        Some(prev) if !prev.is_empty() => format!("{prev}, {}", peer_addr.ip()),
+        _ => peer_addr.ip().to_string(),
+    };
+    if let Ok(hv) = HeaderValue::from_str(&xff_val) {
+        out.push((HeaderName::from_static("x-forwarded-for"), hv));
+    }
+
+    out
+}
+
+async fn connect_initial_upstream(
+    spec: &UpstreamConnectSpec,
+    config: &RuntimeConfig,
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+    let mut delay = config.http_retry_delay;
+    let mut last_err = String::new();
+
+    for attempt in 0..config.http_retry_attempts {
+        match connect_upstream_once(spec).await {
+            Ok(pair) => return Ok(pair),
+            Err(err) => {
+                last_err = err;
+                if attempt + 1 < config.http_retry_attempts {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(config.reconnect_max);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn connect_upstream_once(
+    spec: &UpstreamConnectSpec,
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+    let stream = TcpStream::connect(&spec.socket_addr)
+        .await
+        .map_err(|err| format!("tcp connect to {} failed: {err}", spec.socket_addr))?;
+    let _ = stream.set_nodelay(true);
+
+    let mut request = spec
+        .ws_uri
+        .as_str()
+        .into_client_request()
+        .map_err(|err| format!("invalid upstream ws request '{}': {err}", spec.ws_uri))?;
+
+    for (name, value) in &spec.forwarded_headers {
+        request.headers_mut().append(name.clone(), value.clone());
+    }
+
+    client_async(request, stream)
+        .await
+        .map_err(|err| format!("upstream ws handshake failed: {err}"))
+}
+
+enum ReconnectOutcome {
+    Reconnected(Box<UpstreamWs>),
+    DownstreamClosed,
+}
+
+async fn run_relay_session(
+    mut downstream: DownstreamWs,
+    mut upstream: UpstreamWs,
+    spec: UpstreamConnectSpec,
+    config: Arc<RuntimeConfig>,
+    metrics: Arc<Metrics>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let _guard = ActiveWsGuard::new(Arc::clone(&metrics));
+    let mut recorder = FrameRecorder::new(
+        config.record_matchers.clone(),
+        config.unrecord_matchers.clone(),
+        config.record_key_field.as_deref(),
+        config.max_recorded_frames,
+    );
+    let mut buffer = FrameBuffer::new(config.max_buffer_frames, config.max_buffer_bytes);
+
+    loop {
+        let needs_reconnect = loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = downstream.send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "relay shutting down".into(),
+                        }))).await;
+                        let _ = upstream.close(None).await;
+                        return;
+                    }
+                }
+                down_item = downstream.next() => {
+                    match down_item {
+                        Some(Ok(Message::Ping(payload))) => {
+                            if downstream.send(Message::Pong(payload)).await.is_err() {
+                                let _ = upstream.close(None).await;
+                                return;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                        Some(Ok(Message::Close(frame))) => {
+                            let _ = upstream.send(Message::Close(frame.clone())).await;
+                            let _ = downstream.send(Message::Close(frame)).await;
+                            return;
+                        }
+                        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                            let outcome = recorder.observe(&msg);
+                            if let Err(err) = upstream.send(msg.clone()).await {
+                                debug!(error = %err, "upstream send failed; starting handover");
+                                if outcome == ObserveOutcome::Ignored {
+                                    let dropped = buffer.push(msg);
+                                    if dropped > 0 {
+                                        metrics.buffered_drops_total.fetch_add(dropped, Ordering::Relaxed);
+                                    }
+                                }
+                                break true;
+                            }
+                        }
+                        None | Some(Err(_)) => {
+                            let _ = upstream.close(None).await;
+                            return;
+                        }
+                    }
+                }
+                up_item = upstream.next() => {
+                    match up_item {
+                        Some(Ok(Message::Ping(payload))) => {
+                            if upstream.send(Message::Pong(payload)).await.is_err() {
+                                break true;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                            if downstream.send(msg).await.is_err() {
+                                let _ = upstream.close(None).await;
+                                return;
+                            }
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            info!(?frame, upstream = %spec.ws_uri, "upstream closed websocket; holding downstream open");
+                            break true;
+                        }
+                        None => {
+                            info!(upstream = %spec.ws_uri, "upstream websocket EOF; holding downstream open");
+                            break true;
+                        }
+                        Some(Err(err)) => {
+                            info!(error = %err, upstream = %spec.ws_uri, "upstream websocket error; holding downstream open");
+                            break true;
+                        }
+                    }
+                }
+            }
+        };
+
+        if !needs_reconnect {
+            return;
+        }
+
+        match reconnect_upstream(
+            &mut downstream,
+            &spec,
+            &config,
+            &metrics,
+            &mut recorder,
+            &mut buffer,
+            &mut shutdown,
+        )
+        .await
+        {
+            ReconnectOutcome::Reconnected(new_upstream) => {
+                upstream = *new_upstream;
+            }
+            ReconnectOutcome::DownstreamClosed => {
+                return;
+            }
+        }
+    }
+}
+
+async fn reconnect_upstream(
+    downstream: &mut DownstreamWs,
+    spec: &UpstreamConnectSpec,
+    config: &RuntimeConfig,
+    metrics: &Metrics,
+    recorder: &mut FrameRecorder,
+    buffer: &mut FrameBuffer,
+    shutdown: &mut watch::Receiver<bool>,
+) -> ReconnectOutcome {
+    let deadline = Instant::now() + config.reconnect_timeout;
+    let mut backoff = config.reconnect_initial;
+
+    while Instant::now() < deadline {
+        metrics
+            .upstream_reconnects_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        let connect_fut = connect_upstream_once(spec);
+        tokio::pin!(connect_fut);
+
+        let connect_result = loop {
+            tokio::select! {
+                res = &mut connect_fut => break Some(res),
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = downstream.send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "relay shutting down".into(),
+                        }))).await;
+                        return ReconnectOutcome::DownstreamClosed;
+                    }
+                }
+                down_item = downstream.next() => {
+                    if !handle_downstream_during_handover(downstream, down_item, recorder, buffer, metrics).await {
+                        return ReconnectOutcome::DownstreamClosed;
+                    }
+                }
+            }
+        };
+
+        if let Some(Ok((mut new_upstream, _))) = connect_result {
+            if replay_and_flush(&mut new_upstream, recorder, buffer)
+                .await
+                .is_ok()
+            {
+                metrics
+                    .seamless_handovers_total
+                    .fetch_add(1, Ordering::Relaxed);
+                info!(upstream = %spec.ws_uri, "upstream websocket handover succeeded");
+                return ReconnectOutcome::Reconnected(Box::new(new_upstream));
+            }
+            debug!(upstream = %spec.ws_uri, "replay or flush failed on fresh upstream; retrying");
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = backoff.min(deadline - now);
+        backoff = (backoff * 2).min(config.reconnect_max);
+
+        let sleep_fut = tokio::time::sleep(wait);
+        tokio::pin!(sleep_fut);
+
+        loop {
+            tokio::select! {
+                _ = &mut sleep_fut => break,
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = downstream.send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "relay shutting down".into(),
+                        }))).await;
+                        return ReconnectOutcome::DownstreamClosed;
+                    }
+                }
+                down_item = downstream.next() => {
+                    if !handle_downstream_during_handover(downstream, down_item, recorder, buffer, metrics).await {
+                        return ReconnectOutcome::DownstreamClosed;
+                    }
+                }
+            }
+        }
+    }
+
+    metrics
+        .failed_handovers_total
+        .fetch_add(1, Ordering::Relaxed);
+    warn!(upstream = %spec.ws_uri, "upstream websocket reconnect timed out");
+    let _ = downstream
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Error,
+            reason: "upstream reconnect timeout".into(),
+        })))
+        .await;
+    ReconnectOutcome::DownstreamClosed
+}
+
+async fn handle_downstream_during_handover(
+    downstream: &mut DownstreamWs,
+    item: Option<Result<Message, tungstenite::Error>>,
+    recorder: &mut FrameRecorder,
+    buffer: &mut FrameBuffer,
+    metrics: &Metrics,
+) -> bool {
+    match item {
+        Some(Ok(Message::Ping(payload))) => downstream.send(Message::Pong(payload)).await.is_ok(),
+        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => true,
+        Some(Ok(Message::Close(frame))) => {
+            let _ = downstream.send(Message::Close(frame)).await;
+            false
+        }
+        Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+            if recorder.observe(&msg) == ObserveOutcome::Ignored {
+                let dropped = buffer.push(msg);
+                if dropped > 0 {
+                    metrics
+                        .buffered_drops_total
+                        .fetch_add(dropped, Ordering::Relaxed);
+                }
+            }
+            true
+        }
+        None | Some(Err(_)) => false,
+    }
+}
+
+async fn replay_and_flush(
+    upstream: &mut UpstreamWs,
+    recorder: &FrameRecorder,
+    buffer: &mut FrameBuffer,
+) -> Result<(), tungstenite::Error> {
+    for frame in recorder.replay_frames() {
+        upstream.send(frame).await?;
+    }
+    while let Some(frame) = buffer.pop_front() {
+        if let Err(err) = upstream.send(frame.clone()).await {
+            buffer.push_front(frame);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn empty_body() -> ProxyBody {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(
+            Full::new(Bytes::from_static(body.as_bytes()))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .expect("static text response")
+}

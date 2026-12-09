@@ -1,0 +1,272 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tracing::warn;
+
+use crate::config::RuntimeConfig;
+use crate::metrics::Metrics;
+use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade};
+
+pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+pub async fn handle_request(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    config: Arc<RuntimeConfig>,
+    metrics: Arc<Metrics>,
+    shutdown: watch::Receiver<bool>,
+    drain_guard: mpsc::Sender<()>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let path = req.uri().path();
+
+    if req.method() == Method::GET || req.method() == Method::HEAD {
+        if path == config.health_path {
+            return Ok(text_response(StatusCode::OK, "ok\n".to_string()));
+        }
+        if path == config.ready_path {
+            return Ok(handle_readyz(&config, &shutdown).await);
+        }
+        if path == config.metrics_path {
+            let body = metrics.render_prometheus();
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+                .body(full_body(body))
+                .expect("metrics response"));
+        }
+    }
+
+    if is_websocket_upgrade(&req) {
+        return Ok(handle_websocket_upgrade(
+            req,
+            peer_addr,
+            config,
+            metrics,
+            shutdown,
+            drain_guard,
+        )
+        .await);
+    }
+
+    Ok(proxy_http_streaming(req, peer_addr, &config, &metrics).await)
+}
+
+async fn handle_readyz(
+    config: &RuntimeConfig,
+    shutdown: &watch::Receiver<bool>,
+) -> Response<ProxyBody> {
+    if *shutdown.borrow() {
+        return text_response(StatusCode::SERVICE_UNAVAILABLE, "draining\n".to_string());
+    }
+
+    let addr = config.upstream.socket_addr_string();
+    let probe = tokio::time::timeout(Duration::from_secs(2), async {
+        let stream = TcpStream::connect(&addr).await.map_err(|e| e.to_string())?;
+        let Some(ref ready_path) = config.upstream_ready_path else {
+            return Ok::<(), String>(());
+        };
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let probe_req = Request::builder()
+            .method(Method::GET)
+            .uri(ready_path.as_str())
+            .header(HOST, config.upstream.authority.as_str())
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| e.to_string())?;
+        let resp = sender
+            .send_request(probe_req)
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("upstream returned {}", resp.status()))
+        }
+    })
+    .await;
+
+    match probe {
+        Ok(Ok(())) => text_response(StatusCode::OK, "ready\n".to_string()),
+        _ => text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream not ready\n".to_string(),
+        ),
+    }
+}
+
+async fn proxy_http_streaming(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    config: &RuntimeConfig,
+    metrics: &Metrics,
+) -> Response<ProxyBody> {
+    metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let attempts = if is_idempotent(req.method()) {
+        config.http_retry_attempts
+    } else {
+        1
+    };
+
+    let mut sender = match connect_http_upstream(config, attempts).await {
+        Ok(sender) => sender,
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP connect failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream unavailable\n".to_string(),
+            );
+        }
+    };
+
+    let (mut parts, body) = req.into_parts();
+    sanitize_request_headers(&mut parts.headers, &config.upstream.authority, peer_addr);
+
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    if let Ok(new_uri) = path_and_query.parse() {
+        parts.uri = new_uri;
+    }
+
+    let upstream_req = Request::from_parts(parts, body);
+    match sender.send_request(upstream_req).await {
+        Ok(resp) => {
+            let (mut resp_parts, resp_body) = resp.into_parts();
+            strip_hop_by_hop_headers(&mut resp_parts.headers);
+            Response::from_parts(resp_parts, resp_body.boxed())
+        }
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP request failed");
+            text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream request error\n".to_string(),
+            )
+        }
+    }
+}
+
+async fn connect_http_upstream(
+    config: &RuntimeConfig,
+    attempts: usize,
+) -> Result<hyper::client::conn::http1::SendRequest<Incoming>, String> {
+    let addr = config.upstream.socket_addr_string();
+    let mut delay = config.http_retry_delay;
+    let mut last_err = String::new();
+
+    for attempt in 0..attempts.max(1) {
+        match TcpStream::connect(&addr).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                    Ok((sender, conn)) => {
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        return Ok(sender);
+                    }
+                    Err(err) => {
+                        last_err = format!("http1 handshake failed: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = format!("tcp connect to {addr} failed: {err}");
+            }
+        }
+
+        if attempt + 1 < attempts {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(config.reconnect_max);
+        }
+    }
+
+    Err(last_err)
+}
+
+fn is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::PUT | Method::DELETE | Method::TRACE
+    )
+}
+
+fn sanitize_request_headers(
+    headers: &mut http::HeaderMap,
+    upstream_authority: &str,
+    peer_addr: SocketAddr,
+) {
+    strip_hop_by_hop_headers(headers);
+
+    if let Ok(host_val) = HeaderValue::from_str(upstream_authority) {
+        headers.insert(HOST, host_val);
+    }
+
+    let xff_name = HeaderName::from_static("x-forwarded-for");
+    let new_xff = match headers.get(&xff_name).and_then(|v| v.to_str().ok()) {
+        Some(prev) if !prev.is_empty() => format!("{prev}, {}", peer_addr.ip()),
+        _ => peer_addr.ip().to_string(),
+    };
+    if let Ok(val) = HeaderValue::from_str(&new_xff) {
+        headers.insert(xff_name, val);
+    }
+}
+
+fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap) {
+    let extra_connection_headers: Vec<HeaderName> = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+
+    for name in extra_connection_headers {
+        headers.remove(name);
+    }
+
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+fn full_body(data: String) -> ProxyBody {
+    Full::new(Bytes::from(data))
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn text_response(status: StatusCode, body: String) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(full_body(body))
+        .expect("text response")
+}

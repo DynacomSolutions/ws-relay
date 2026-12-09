@@ -1,0 +1,125 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ws-relay.fullname" . }}
+  labels:
+    {{- include "ws-relay.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  strategy:
+    {{- toYaml .Values.strategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "ws-relay.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- if .Values.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: {{ .Values.metricsPath | quote }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "ws-relay.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "ws-relay.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: ws-relay
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            - name: WS_RELAY_LISTEN
+              value: "0.0.0.0:8080"
+            - name: WS_RELAY_UPSTREAM
+              value: {{ .Values.upstream | quote }}
+            {{- if .Values.recordMatch }}
+            - name: WS_RELAY_RECORD_MATCH
+              value: {{ join "," .Values.recordMatch | quote }}
+            {{- end }}
+            {{- if .Values.unrecordMatch }}
+            - name: WS_RELAY_UNRECORD_MATCH
+              value: {{ join "," .Values.unrecordMatch | quote }}
+            {{- end }}
+            {{- if .Values.recordKeyField }}
+            - name: WS_RELAY_RECORD_KEY_FIELD
+              value: {{ .Values.recordKeyField | quote }}
+            {{- end }}
+            - name: WS_RELAY_MAX_RECORDED_FRAMES
+              value: {{ .Values.maxRecordedFrames | quote }}
+            - name: WS_RELAY_MAX_BUFFER_FRAMES
+              value: {{ .Values.maxBufferFrames | quote }}
+            - name: WS_RELAY_MAX_BUFFER_BYTES
+              value: {{ .Values.maxBufferBytes | quote }}
+            - name: WS_RELAY_RECONNECT_INITIAL_MS
+              value: {{ .Values.reconnectInitialMs | quote }}
+            - name: WS_RELAY_RECONNECT_MAX_MS
+              value: {{ .Values.reconnectMaxMs | quote }}
+            - name: WS_RELAY_RECONNECT_TIMEOUT_MS
+              value: {{ .Values.reconnectTimeoutMs | quote }}
+            - name: WS_RELAY_HTTP_RETRY_ATTEMPTS
+              value: {{ .Values.httpRetryAttempts | quote }}
+            - name: WS_RELAY_HTTP_RETRY_DELAY_MS
+              value: {{ .Values.httpRetryDelayMs | quote }}
+            - name: WS_RELAY_HEALTH_PATH
+              value: {{ .Values.healthPath | quote }}
+            - name: WS_RELAY_READY_PATH
+              value: {{ .Values.readyPath | quote }}
+            - name: WS_RELAY_METRICS_PATH
+              value: {{ .Values.metricsPath | quote }}
+            {{- if .Values.upstreamReadyPath }}
+            - name: WS_RELAY_UPSTREAM_READY_PATH
+              value: {{ .Values.upstreamReadyPath | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.healthPath }}
+              port: http
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.readyPath }}
+              port: http
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
