@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
-    CONNECTION, HeaderName, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
+    CONNECTION, HOST, HeaderName, HeaderValue, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
     SEC_WEBSOCKET_PROTOCOL, SET_COOKIE, UPGRADE,
 };
 use http::{Request, Response, StatusCode};
@@ -170,6 +170,12 @@ fn collect_forwarded_ws_headers(
 ) -> Vec<(HeaderName, HeaderValue)> {
     let mut out = Vec::new();
     let mut existing_xff: Option<String> = None;
+    let mut has_xfh = false;
+
+    let incoming_host = headers
+        .get(HOST)
+        .filter(|v| !v.as_bytes().iter().all(|b| b.is_ascii_whitespace()))
+        .cloned();
 
     for (name, value) in headers {
         let lower = name.as_str();
@@ -197,7 +203,23 @@ fn collect_forwarded_ws_headers(
             }
             continue;
         }
+        if lower == "x-forwarded-host" {
+            if value.as_bytes().iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            has_xfh = true;
+        }
         out.push((name.clone(), value.clone()));
+    }
+
+    if let Some(host_val) = incoming_host {
+        if !has_xfh {
+            out.push((
+                HeaderName::from_static("x-forwarded-host"),
+                host_val.clone(),
+            ));
+        }
+        out.push((HOST, host_val));
     }
 
     let xff_val = match existing_xff {
@@ -233,6 +255,26 @@ async fn connect_initial_upstream(
     Err(last_err)
 }
 
+fn build_upstream_ws_request(
+    spec: &UpstreamConnectSpec,
+) -> Result<tungstenite::handshake::client::Request, String> {
+    let mut request = spec
+        .ws_uri
+        .as_str()
+        .into_client_request()
+        .map_err(|err| format!("invalid upstream ws request '{}': {err}", spec.ws_uri))?;
+
+    for (name, value) in &spec.forwarded_headers {
+        if name == HOST {
+            request.headers_mut().insert(HOST, value.clone());
+        } else {
+            request.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+
+    Ok(request)
+}
+
 async fn connect_upstream_once(
     spec: &UpstreamConnectSpec,
 ) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
@@ -241,15 +283,7 @@ async fn connect_upstream_once(
         .map_err(|err| format!("tcp connect to {} failed: {err}", spec.socket_addr))?;
     let _ = stream.set_nodelay(true);
 
-    let mut request = spec
-        .ws_uri
-        .as_str()
-        .into_client_request()
-        .map_err(|err| format!("invalid upstream ws request '{}': {err}", spec.ws_uri))?;
-
-    for (name, value) in &spec.forwarded_headers {
-        request.headers_mut().append(name.clone(), value.clone());
-    }
+    let request = build_upstream_ws_request(spec)?;
 
     client_async(request, stream)
         .await
@@ -540,4 +574,101 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> 
                 .boxed(),
         )
         .expect("static text response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_peer() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 54321)
+    }
+
+    #[test]
+    fn ws_request_preserves_single_host_and_sets_x_forwarded_host() {
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"));
+        incoming.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("session=abc"),
+        );
+        incoming.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-1"),
+        );
+
+        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer());
+        let spec = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
+            forwarded_headers: forwarded,
+        };
+        let req = build_upstream_ws_request(&spec).expect("build ws request");
+
+        let hosts: Vec<&str> = req
+            .headers()
+            .get_all(HOST)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(hosts, vec!["t3.hq0.dynacom.dev"]);
+        assert_eq!(
+            req.headers().get("x-forwarded-host").unwrap(),
+            "t3.hq0.dynacom.dev"
+        );
+        assert_eq!(
+            req.headers().get(http::header::COOKIE).unwrap(),
+            "session=abc"
+        );
+        assert_eq!(
+            req.headers().get(http::header::AUTHORIZATION).unwrap(),
+            "Bearer tok-1"
+        );
+    }
+
+    #[test]
+    fn ws_request_keeps_existing_x_forwarded_host() {
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"));
+        incoming.insert(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("edge.dynacom.dev"),
+        );
+
+        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer());
+        let spec = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
+            forwarded_headers: forwarded,
+        };
+        let req = build_upstream_ws_request(&spec).expect("build ws request");
+
+        assert_eq!(req.headers().get(HOST).unwrap(), "t3.hq0.dynacom.dev");
+        assert_eq!(
+            req.headers().get("x-forwarded-host").unwrap(),
+            "edge.dynacom.dev"
+        );
+    }
+
+    #[test]
+    fn ws_request_falls_back_to_upstream_authority_when_host_absent() {
+        let incoming = http::HeaderMap::new();
+        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer());
+        let spec = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
+            forwarded_headers: forwarded,
+        };
+        let req = build_upstream_ws_request(&spec).expect("build ws request");
+
+        let hosts: Vec<&str> = req
+            .headers()
+            .get_all(HOST)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(hosts, vec!["t3-hq0.t3-cluster.svc.cluster.local:3773"]);
+        assert!(req.headers().get("x-forwarded-host").is_none());
+    }
 }

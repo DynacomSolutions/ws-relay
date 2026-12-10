@@ -439,6 +439,257 @@ async fn http_sse_streaming_and_health_endpoints_work() {
     upstream_task.abort();
 }
 
+#[tokio::test]
+async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_absent() {
+    use http::header::AUTHORIZATION;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let host = req
+                        .headers()
+                        .get(HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let xfh = req
+                        .headers()
+                        .get("x-forwarded-host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let dpop = req
+                        .headers()
+                        .get("dpop")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let auth = req
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = format!(
+                        "method={};path={};host={host};xfh={xfh};dpop={dpop};auth={auth}",
+                        req.method(),
+                        req.uri()
+                    );
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .body(
+                            Full::new(Bytes::from(body))
+                                .map_err(|never| match never {})
+                                .boxed(),
+                        )
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 1_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    // POST /oauth/token preserves Host, DPoP, and Authorization.
+    let stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/token")
+        .header(HOST, "t3.hq0.dynacom.dev")
+        .header("dpop", "proof-jwt-token")
+        .header(AUTHORIZATION, "DPoP access-token")
+        .body(Full::new(Bytes::from_static(b"grant_type=refresh_token")))
+        .unwrap();
+    let post_resp = sender.send_request(post_req).await.unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_body = post_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8_lossy(&post_body),
+        "method=POST;path=/oauth/token;host=t3.hq0.dynacom.dev;xfh=t3.hq0.dynacom.dev;dpop=proof-jwt-token;auth=DPoP access-token"
+    );
+
+    // GET request preserves Host and keeps an existing x-forwarded-host.
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/me")
+        .header(HOST, "t3.hq0.dynacom.dev")
+        .header("x-forwarded-host", "edge.dynacom.dev")
+        .header(AUTHORIZATION, "Bearer abc")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let get_resp = sender.send_request(get_req).await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_body = get_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8_lossy(&get_body),
+        "method=GET;path=/api/me;host=t3.hq0.dynacom.dev;xfh=edge.dynacom.dev;dpop=;auth=Bearer abc"
+    );
+
+    // HTTP/1.0 request without Host falls back to upstream authority.
+    let mut raw_stream = TcpStream::connect(relay_addr).await.unwrap();
+    raw_stream
+        .write_all(b"GET /no-host HTTP/1.0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw_resp = Vec::new();
+    raw_stream.read_to_end(&mut raw_resp).await.unwrap();
+    let raw_text = String::from_utf8_lossy(&raw_resp);
+    let expected_fallback =
+        format!("method=GET;path=/no-host;host={upstream_addr};xfh=;dpop=;auth=");
+    assert!(
+        raw_text.ends_with(&expected_fallback),
+        "unexpected response without Host:\n{raw_text}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
+    use http::header::{AUTHORIZATION, COOKIE};
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (hdr_tx, hdr_rx) =
+        oneshot::channel::<(Vec<String>, Option<String>, Option<String>, Option<String>)>();
+
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut hdr_tx = Some(hdr_tx);
+        let mut ws = accept_hdr_async(
+            stream,
+            move |req: &WsServerRequest, resp: WsServerResponse| {
+                let hosts: Vec<String> = req
+                    .headers()
+                    .get_all(HOST)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(ToString::to_string))
+                    .collect();
+                let xfh = req
+                    .headers()
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let cookie = req
+                    .headers()
+                    .get(COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let auth = req
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                if let Some(tx) = hdr_tx.take() {
+                    let _ = tx.send((hosts, xfh, cookie, auth));
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .expect("accept upstream ws");
+        let _ = ws.close(None).await;
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 1_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    let mut ws_req = format!("ws://{relay_addr}/ws")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert(HOST, "t3.hq0.dynacom.dev".parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert(COOKIE, "sid=xyz789".parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert(AUTHORIZATION, "DPoP ws-token".parse().unwrap());
+
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect to relay");
+
+    let (hosts, xfh, cookie, auth) = tokio::time::timeout(Duration::from_secs(2), hdr_rx)
+        .await
+        .expect("receive headers timeout")
+        .expect("headers channel");
+    assert_eq!(hosts, vec!["t3.hq0.dynacom.dev".to_string()]);
+    assert_eq!(xfh.as_deref(), Some("t3.hq0.dynacom.dev"));
+    assert_eq!(cookie.as_deref(), Some("sid=xyz789"));
+    assert_eq!(auth.as_deref(), Some("DPoP ws-token"));
+
+    let _ = client_ws.close(None).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+}
+
 struct MpscFrameStream(mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>);
 
 fn tokio_stream_from_mpsc(

@@ -216,7 +216,20 @@ fn sanitize_request_headers(
 ) {
     strip_hop_by_hop_headers(headers);
 
-    if let Ok(host_val) = HeaderValue::from_str(upstream_authority) {
+    let incoming_host = headers
+        .get(HOST)
+        .filter(|v| !v.as_bytes().iter().all(|b| b.is_ascii_whitespace()))
+        .cloned();
+
+    let xfh_name = HeaderName::from_static("x-forwarded-host");
+    if let Some(host_val) = incoming_host {
+        let has_xfh = headers
+            .get(&xfh_name)
+            .is_some_and(|v| !v.as_bytes().iter().all(|b| b.is_ascii_whitespace()));
+        if !has_xfh {
+            headers.insert(xfh_name, host_val);
+        }
+    } else if let Ok(host_val) = HeaderValue::from_str(upstream_authority) {
         headers.insert(HOST, host_val);
     }
 
@@ -269,4 +282,95 @@ fn text_response(status: StatusCode, body: String) -> Response<ProxyBody> {
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(full_body(body))
         .expect("text response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_peer() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 43210)
+    }
+
+    #[test]
+    fn sanitize_preserves_host_and_sets_x_forwarded_host() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"));
+        headers.insert(
+            HeaderName::from_static("dpop"),
+            HeaderValue::from_static("eyJ0eXAiOiJkcG9wK2p3dCJ9.payload.sig"),
+        );
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("DPoP access-token-123"),
+        );
+
+        sanitize_request_headers(
+            &mut headers,
+            "t3-hq0.t3-cluster.svc.cluster.local:3773",
+            test_peer(),
+        );
+
+        assert_eq!(headers.get(HOST).unwrap(), "t3.hq0.dynacom.dev");
+        assert_eq!(
+            headers.get("x-forwarded-host").unwrap(),
+            "t3.hq0.dynacom.dev"
+        );
+        assert_eq!(
+            headers.get("dpop").unwrap(),
+            "eyJ0eXAiOiJkcG9wK2p3dCJ9.payload.sig"
+        );
+        assert_eq!(
+            headers.get(http::header::AUTHORIZATION).unwrap(),
+            "DPoP access-token-123"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_existing_x_forwarded_host() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"));
+        headers.insert(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("edge.dynacom.dev"),
+        );
+
+        sanitize_request_headers(
+            &mut headers,
+            "t3-hq0.t3-cluster.svc.cluster.local:3773",
+            test_peer(),
+        );
+
+        assert_eq!(headers.get(HOST).unwrap(), "t3.hq0.dynacom.dev");
+        assert_eq!(headers.get("x-forwarded-host").unwrap(), "edge.dynacom.dev");
+    }
+
+    #[test]
+    fn sanitize_falls_back_to_upstream_authority_when_host_absent_or_empty() {
+        let mut absent = http::HeaderMap::new();
+        sanitize_request_headers(
+            &mut absent,
+            "t3-hq0.t3-cluster.svc.cluster.local:3773",
+            test_peer(),
+        );
+        assert_eq!(
+            absent.get(HOST).unwrap(),
+            "t3-hq0.t3-cluster.svc.cluster.local:3773"
+        );
+        assert!(absent.get("x-forwarded-host").is_none());
+
+        let mut empty = http::HeaderMap::new();
+        empty.insert(HOST, HeaderValue::from_static("   "));
+        sanitize_request_headers(
+            &mut empty,
+            "t3-hq0.t3-cluster.svc.cluster.local:3773",
+            test_peer(),
+        );
+        assert_eq!(
+            empty.get(HOST).unwrap(),
+            "t3-hq0.t3-cluster.svc.cluster.local:3773"
+        );
+        assert!(empty.get("x-forwarded-host").is_none());
+    }
 }
