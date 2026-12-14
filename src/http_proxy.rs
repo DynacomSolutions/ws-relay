@@ -11,6 +11,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::config::RuntimeConfig;
@@ -58,7 +59,7 @@ pub async fn handle_request(
         .await);
     }
 
-    Ok(proxy_http_streaming(req, peer_addr, &config, &metrics).await)
+    Ok(proxy_http_streaming(req, peer_addr, &config, &metrics, shutdown).await)
 }
 
 async fn handle_readyz(
@@ -69,12 +70,16 @@ async fn handle_readyz(
         return text_response(StatusCode::SERVICE_UNAVAILABLE, "draining\n".to_string());
     }
 
+    // By default the relay stays Ready while upstream restarts so Kubernetes keeps it in Service
+    // endpoints and lets it buffer/retry traffic across the handover. Only probe upstream when
+    // an explicit upstream readiness path is configured.
+    let Some(ref ready_path) = config.upstream_ready_path else {
+        return text_response(StatusCode::OK, "ready\n".to_string());
+    };
+
     let addr = config.upstream.socket_addr_string();
     let probe = tokio::time::timeout(Duration::from_secs(2), async {
         let stream = TcpStream::connect(&addr).await.map_err(|e| e.to_string())?;
-        let Some(ref ready_path) = config.upstream_ready_path else {
-            return Ok::<(), String>(());
-        };
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| e.to_string())?;
@@ -113,16 +118,14 @@ async fn proxy_http_streaming(
     peer_addr: SocketAddr,
     config: &RuntimeConfig,
     metrics: &Metrics,
+    shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
 
-    let attempts = if is_idempotent(req.method()) {
-        config.http_retry_attempts
-    } else {
-        1
-    };
-
-    let mut sender = match connect_http_upstream(config, attempts).await {
+    // Retrying TCP connect + HTTP/1 client handshake before any request bytes are transmitted is
+    // safe for every HTTP method (including POST), so requests arriving during an upstream
+    // handover wait for the new backend instead of failing immediately with 502.
+    let mut sender = match connect_http_upstream(config, shutdown).await {
         Ok(sender) => sender,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -166,14 +169,17 @@ async fn proxy_http_streaming(
 
 async fn connect_http_upstream(
     config: &RuntimeConfig,
-    attempts: usize,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<hyper::client::conn::http1::SendRequest<Incoming>, String> {
     let addr = config.upstream.socket_addr_string();
-    let mut delay = config.http_retry_delay;
-    let mut last_err = String::new();
+    let deadline = Instant::now() + config.reconnect_timeout;
+    let mut delay = config.reconnect_initial;
 
-    for attempt in 0..attempts.max(1) {
-        match TcpStream::connect(&addr).await {
+    loop {
+        if *shutdown.borrow() {
+            return Err("relay shutting down".to_string());
+        }
+        let last_err = match TcpStream::connect(&addr).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
@@ -183,30 +189,27 @@ async fn connect_http_upstream(
                         });
                         return Ok(sender);
                     }
-                    Err(err) => {
-                        last_err = format!("http1 handshake failed: {err}");
-                    }
+                    Err(err) => format!("http1 handshake failed: {err}"),
                 }
             }
-            Err(err) => {
-                last_err = format!("tcp connect to {addr} failed: {err}");
+            Err(err) => format!("tcp connect to {addr} failed: {err}"),
+        };
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err);
+        }
+        let sleep_for = delay.min(deadline - now);
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Err("relay shutting down".to_string());
+                }
             }
         }
-
-        if attempt + 1 < attempts {
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(config.reconnect_max);
-        }
+        delay = (delay * 2).min(config.reconnect_max);
     }
-
-    Err(last_err)
-}
-
-fn is_idempotent(method: &Method) -> bool {
-    matches!(
-        *method,
-        Method::GET | Method::HEAD | Method::OPTIONS | Method::PUT | Method::DELETE | Method::TRACE
-    )
 }
 
 fn sanitize_request_headers(

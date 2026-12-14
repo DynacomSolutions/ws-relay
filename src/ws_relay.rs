@@ -111,7 +111,13 @@ pub async fn handle_websocket_upgrade(
         forwarded_headers,
     };
 
-    let (upstream_ws, upstream_resp) = match connect_initial_upstream(&spec, &config).await {
+    let (upstream_ws, upstream_resp) = match connect_initial_upstream(
+        &spec,
+        &config,
+        shutdown.clone(),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             warn!(error = %err, upstream = %spec.ws_uri, "initial upstream websocket connect failed");
@@ -233,26 +239,48 @@ fn collect_forwarded_ws_headers(
     out
 }
 
+fn is_non_retryable_ws_handshake_error(err: &str) -> bool {
+    // Do not retry explicit 4xx client rejections (for example 401/403/404) for the full
+    // reconnect timeout; only retry transport errors and 5xx handover responses.
+    err.contains("HTTP error: 4")
+}
+
 async fn connect_initial_upstream(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
-    let mut delay = config.http_retry_delay;
-    let mut last_err = String::new();
+    let deadline = Instant::now() + config.reconnect_timeout;
+    let mut delay = config.reconnect_initial;
 
-    for attempt in 0..config.http_retry_attempts {
-        match connect_upstream_once(spec).await {
+    loop {
+        if *shutdown.borrow() {
+            return Err("relay shutting down".to_string());
+        }
+        let last_err = match connect_upstream_once(spec).await {
             Ok(pair) => return Ok(pair),
             Err(err) => {
-                last_err = err;
-                if attempt + 1 < config.http_retry_attempts {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(config.reconnect_max);
+                if is_non_retryable_ws_handshake_error(&err) {
+                    return Err(err);
+                }
+                err
+            }
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err);
+        }
+        let sleep_for = delay.min(deadline - now);
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Err("relay shutting down".to_string());
                 }
             }
         }
+        delay = (delay * 2).min(config.reconnect_max);
     }
-    Err(last_err)
 }
 
 fn build_upstream_ws_request(
