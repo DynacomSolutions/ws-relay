@@ -690,6 +690,172 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
     let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
 }
 
+#[tokio::test]
+async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() {
+    use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
+    use hyper::body::Incoming;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    // Reserve a free port, then drop the listener so upstream is temporarily unreachable (simulating
+    // a backend pod handover where the old pod stopped listening before the new pod bound the port).
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    // 1. /readyz MUST stay 200 OK while upstream is down so Kubernetes keeps the relay in Service endpoints.
+    let (ready_status, ready_body) = http_get(relay_addr, "/readyz").await;
+    assert_eq!(ready_status, StatusCode::OK);
+    assert_eq!(ready_body, "ready\n");
+
+    // 2. Start HTTP GET, HTTP POST, and a brand-new WebSocket connect while upstream is down.
+    let get_task = tokio::spawn(http_get(relay_addr, "/api/after-handover"));
+    let post_task = tokio::spawn(async move {
+        let stream = TcpStream::connect(relay_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/submit")
+            .header(HOST, relay_addr.to_string())
+            .body(Full::new(Bytes::from_static(b"hello-post")))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).to_string())
+    });
+    let ws_task = tokio::spawn(async move {
+        let ws_url = format!("ws://{relay_addr}/ws");
+        let (mut ws, resp) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .expect("new ws connects once upstream returns");
+        let _ = ws.close(None).await;
+        resp.status()
+    });
+
+    // Keep upstream down for 400 ms (longer than the old 150 ms 3-attempt limit), then start upstream.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let upstream_listener = TcpListener::bind(upstream_addr).await.unwrap();
+    let upstream_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(|req: Request<Incoming>| async move {
+                    if req
+                        .headers()
+                        .get(UPGRADE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                    {
+                        let key = req
+                            .headers()
+                            .get(SEC_WEBSOCKET_KEY)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_string();
+                        let accept = derive_accept_key(key.as_bytes());
+                        let on_upgrade = hyper::upgrade::on(req);
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = on_upgrade.await {
+                                let mut ws = WebSocketStream::from_raw_socket(
+                                    TokioIo::new(upgraded),
+                                    Role::Server,
+                                    None,
+                                )
+                                .await;
+                                let _ = ws.next().await;
+                            }
+                        });
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header(UPGRADE, "websocket")
+                                .header(CONNECTION, "Upgrade")
+                                .header(SEC_WEBSOCKET_ACCEPT, accept)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let reply = format!("{method}:{path}:{}", String::from_utf8_lossy(&body));
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(reply)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(io, service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let (get_status, get_body) = tokio::time::timeout(Duration::from_secs(3), get_task)
+        .await
+        .expect("GET timeout")
+        .unwrap();
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(get_body, "GET:/api/after-handover:");
+
+    let (post_status, post_body) = tokio::time::timeout(Duration::from_secs(3), post_task)
+        .await
+        .expect("POST timeout")
+        .unwrap();
+    assert_eq!(post_status, StatusCode::OK);
+    assert_eq!(post_body, "POST:/api/submit:hello-post");
+
+    let ws_status = tokio::time::timeout(Duration::from_secs(3), ws_task)
+        .await
+        .expect("WS timeout")
+        .unwrap();
+    assert_eq!(ws_status, StatusCode::SWITCHING_PROTOCOLS);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+}
+
 struct MpscFrameStream(mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>);
 
 fn tokio_stream_from_mpsc(
