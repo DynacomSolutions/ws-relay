@@ -60,6 +60,52 @@ struct UpstreamConnectSpec {
     forwarded_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
+impl UpstreamConnectSpec {
+    fn has_persistent_credential(&self) -> bool {
+        self.forwarded_headers.iter().any(|(name, val)| {
+            let lower = name.as_str();
+            if lower == "cookie" {
+                return !val.is_empty();
+            }
+            if lower == "authorization" {
+                return val
+                    .to_str()
+                    .ok()
+                    .is_some_and(|s| s.len() > 7 && s[..7].eq_ignore_ascii_case("bearer "));
+            }
+            false
+        })
+    }
+
+    fn prepare_for_reconnect(&mut self) {
+        if !self.has_persistent_credential() {
+            return;
+        }
+        self.ws_uri = strip_query_params(&self.ws_uri, &["wsTicket", "dpop"]);
+    }
+}
+
+fn strip_query_params(uri: &str, drop_keys: &[&str]) -> String {
+    let Some((base, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            !drop_keys.contains(&key)
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
 pub fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
     let has_upgrade_ws = req
         .headers()
@@ -105,7 +151,7 @@ pub async fn handle_websocket_upgrade(
     let ws_uri = config.upstream.ws_uri(path_and_query);
     let forwarded_headers = collect_forwarded_ws_headers(req.headers(), peer_addr);
 
-    let spec = UpstreamConnectSpec {
+    let mut spec = UpstreamConnectSpec {
         socket_addr: config.upstream.socket_addr_string(),
         ws_uri,
         forwarded_headers,
@@ -124,6 +170,12 @@ pub async fn handle_websocket_upgrade(
             return text_response(StatusCode::BAD_GATEWAY, "upstream websocket unavailable\n");
         }
     };
+
+    // Strip any short-lived single-use/expiring `wsTicket` query param on subsequent handover
+    // reconnects ONLY when a persistent credential (Cookie or Bearer Authorization header) is also
+    // present, so reconnects after >5 minutes authenticate with the long-lived session credential
+    // instead of failing 401 on an expired wsTicket.
+    spec.prepare_for_reconnect();
 
     let accept_key = derive_accept_key(client_key.as_bytes());
     let mut resp_builder = Response::builder()
@@ -482,18 +534,38 @@ async fn reconnect_upstream(
             }
         };
 
-        if let Some(Ok((mut new_upstream, _))) = connect_result {
-            if replay_and_flush(&mut new_upstream, recorder, buffer)
-                .await
-                .is_ok()
-            {
-                metrics
-                    .seamless_handovers_total
-                    .fetch_add(1, Ordering::Relaxed);
-                info!(upstream = %spec.ws_uri, "upstream websocket handover succeeded");
-                return ReconnectOutcome::Reconnected(Box::new(new_upstream));
+        match connect_result {
+            Some(Ok((mut new_upstream, _))) => {
+                if replay_and_flush(&mut new_upstream, recorder, buffer)
+                    .await
+                    .is_ok()
+                {
+                    metrics
+                        .seamless_handovers_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    info!(upstream = %spec.ws_uri, "upstream websocket handover succeeded");
+                    return ReconnectOutcome::Reconnected(Box::new(new_upstream));
+                }
+                debug!(upstream = %spec.ws_uri, "replay or flush failed on fresh upstream; retrying");
             }
-            debug!(upstream = %spec.ws_uri, "replay or flush failed on fresh upstream; retrying");
+            Some(Err(err)) if is_non_retryable_ws_handshake_error(&err) => {
+                // Explicit 4xx rejection from the new upstream (e.g. 401 expired wsTicket /
+                // replayed DPoP proof): retrying the exact same URL/headers will never succeed,
+                // so close downstream promptly to let the client re-mint a fresh ticket and
+                // reconnect instead of hanging for the full reconnect_timeout.
+                metrics
+                    .failed_handovers_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(error = %err, upstream = %spec.ws_uri, "upstream websocket reconnect rejected with 4xx; closing downstream for immediate client re-auth");
+                let _ = downstream
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: "upstream auth refresh required".into(),
+                    })))
+                    .await;
+                return ReconnectOutcome::DownstreamClosed;
+            }
+            _ => {}
         }
 
         let now = Instant::now();
@@ -698,5 +770,46 @@ mod tests {
             .collect();
         assert_eq!(hosts, vec!["t3-hq0.t3-cluster.svc.cluster.local:3773"]);
         assert!(req.headers().get("x-forwarded-host").is_none());
+    }
+
+    #[test]
+    fn prepare_for_reconnect_strips_ws_ticket_when_cookie_or_bearer_present() {
+        let mut with_cookie = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&orchestrationProtocol=2&dpop=xyz"
+                .to_string(),
+            forwarded_headers: vec![(
+                http::header::COOKIE,
+                HeaderValue::from_static("t3_session=longlived"),
+            )],
+        };
+        with_cookie.prepare_for_reconnect();
+        assert_eq!(
+            with_cookie.ws_uri,
+            "ws://t3-hq0:3773/ws?orchestrationProtocol=2"
+        );
+
+        let mut with_bearer = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def".to_string(),
+            forwarded_headers: vec![(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer tok-long"),
+            )],
+        };
+        with_bearer.prepare_for_reconnect();
+        assert_eq!(with_bearer.ws_uri, "ws://t3-hq0:3773/ws");
+
+        // Without Cookie or Bearer, keep wsTicket intact (e.g. short-lived ticket-only clients).
+        let mut ticket_only = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&orchestrationProtocol=2".to_string(),
+            forwarded_headers: vec![(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"))],
+        };
+        ticket_only.prepare_for_reconnect();
+        assert_eq!(
+            ticket_only.ws_uri,
+            "ws://t3-hq0:3773/ws?wsTicket=abc.def&orchestrationProtocol=2"
+        );
     }
 }
