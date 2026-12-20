@@ -153,8 +153,10 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         unrecord_match: vec!["json:type=unsubscribe".to_string()],
         record_key_field: Some("channel".to_string()),
         max_recorded_frames: 32,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 256,
         max_buffer_bytes: 1_048_576,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 20,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -360,8 +362,10 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         unrecord_match: vec![],
         record_key_field: None,
         max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -507,8 +511,10 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         unrecord_match: vec![],
         record_key_field: None,
         max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -642,8 +648,10 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         unrecord_match: vec![],
         record_key_field: None,
         max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -714,8 +722,10 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         unrecord_match: vec![],
         record_key_field: None,
         max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -901,8 +911,10 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         unrecord_match: vec![],
         record_key_field: None,
         max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -957,8 +969,10 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         unrecord_match: vec![],
         record_key_field: None,
         max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 30_000,
@@ -1004,6 +1018,100 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), reject_task).await;
+}
+
+#[tokio::test]
+async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_overflow() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let reply = format!("len={}", body.len());
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(reply)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 16,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 1_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    // 1. Known Content-Length > cap (32 > 16): bypasses retry buffer and streams directly.
+    let stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let big_body = Bytes::from(vec![b'a'; 32]);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/large-known")
+        .header(HOST, relay_addr.to_string())
+        .body(Full::new(big_body))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(String::from_utf8_lossy(&resp_body), "len=32");
+
+    // 2. Chunked GET without Content-Length exceeding cap (32 > 16): fails safely with 413 instead of OOM.
+    let mut raw = TcpStream::connect(relay_addr).await.unwrap();
+    raw.write_all(
+        b"GET /large-chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut raw_resp = Vec::new();
+    raw.read_to_end(&mut raw_resp).await.unwrap();
+    let raw_text = String::from_utf8_lossy(&raw_resp);
+    assert!(
+        raw_text.starts_with("HTTP/1.1 413"),
+        "expected 413 Payload Too Large for oversized chunked idempotent body, got:\n{raw_text}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    upstream_task.abort();
 }
 
 struct MpscFrameStream(mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>);

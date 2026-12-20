@@ -43,6 +43,10 @@ pub struct Config {
     #[arg(long, env = "WS_RELAY_MAX_RECORDED_FRAMES", default_value_t = 256)]
     pub max_recorded_frames: usize,
 
+    /// Maximum total bytes of recorded subscribe frames per WebSocket connection.
+    #[arg(long, env = "WS_RELAY_MAX_RECORDED_BYTES", default_value_t = 262_144)]
+    pub max_recorded_bytes: usize,
+
     /// Maximum number of client frames buffered during an upstream handover.
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_FRAMES", default_value_t = 256)]
     pub max_buffer_frames: usize,
@@ -50,6 +54,15 @@ pub struct Config {
     /// Maximum total bytes buffered during an upstream handover.
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_BYTES", default_value_t = 1_048_576)]
     pub max_buffer_bytes: usize,
+
+    /// Maximum bytes buffered for idempotent HTTP request retries.
+    /// Larger idempotent requests bypass buffering and stream directly to upstream.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_HTTP_RETRY_BODY_BYTES",
+        default_value_t = 1_048_576
+    )]
+    pub max_http_retry_body_bytes: usize,
 
     /// Initial backoff delay in milliseconds when reconnecting upstream.
     #[arg(long, env = "WS_RELAY_RECONNECT_INITIAL_MS", default_value_t = 25)]
@@ -149,8 +162,10 @@ pub struct RuntimeConfig {
     pub unrecord_matchers: Vec<FrameMatcher>,
     pub record_key_field: Option<String>,
     pub max_recorded_frames: usize,
+    pub max_recorded_bytes: usize,
     pub max_buffer_frames: usize,
     pub max_buffer_bytes: usize,
+    pub max_http_retry_body_bytes: usize,
     pub reconnect_initial: Duration,
     pub reconnect_max: Duration,
     pub reconnect_timeout: Duration,
@@ -184,8 +199,10 @@ impl RuntimeConfig {
             unrecord_matchers,
             record_key_field: cfg.record_key_field.clone(),
             max_recorded_frames: cfg.max_recorded_frames.max(1),
+            max_recorded_bytes: cfg.max_recorded_bytes,
             max_buffer_frames: cfg.max_buffer_frames,
             max_buffer_bytes: cfg.max_buffer_bytes,
+            max_http_retry_body_bytes: cfg.max_http_retry_body_bytes,
             reconnect_initial: Duration::from_millis(cfg.reconnect_initial_ms.max(1)),
             reconnect_max: Duration::from_millis(
                 cfg.reconnect_max_ms.max(cfg.reconnect_initial_ms.max(1)),

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use bytes::{Bytes, BytesMut};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -16,7 +16,7 @@ use tracing::warn;
 
 use crate::config::RuntimeConfig;
 use crate::metrics::Metrics;
-use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade};
+use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade, redact_uri};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -136,20 +136,24 @@ async fn proxy_http_streaming(
 
     // Idempotent methods (GET, HEAD, OPTIONS) can safely retry when a dying upstream accepts TCP
     // right before SIGTERM and drops the connection mid-request (connection closed before message
-    // completed / reset). Buffer empty/small bodies for idempotent methods so the request can be
-    // re-dispatched across the handover window with zero 502s.
-    if is_idempotent_method(&parts.method) {
+    // completed / reset). Buffer bodies up to `config.max_http_retry_body_bytes` so the request can
+    // be re-dispatched across the handover window with zero 502s. Larger bodies (known upfront via
+    // Content-Length or size_hint) bypass buffering and stream directly to upstream.
+    if is_idempotent_method(&parts.method)
+        && should_buffer_idempotent_body(&parts.headers, &body, config.max_http_retry_body_bytes)
+    {
         return proxy_idempotent_http(parts, body, config, metrics, shutdown).await;
     }
 
-    // For non-idempotent methods (POST/PUT/PATCH/DELETE), retrying TCP connect + HTTP/1 client
-    // handshake before any request bytes are transmitted is always safe; once bytes are written
-    // we do not blindly replay a mutation.
+    // For non-idempotent methods (POST/PUT/PATCH/DELETE) or oversized idempotent bodies, retrying
+    // TCP connect + HTTP/1 client handshake before any request bytes are transmitted is always
+    // safe; once bytes are written we do not blindly replay the request.
+    let redacted_uri = redact_uri(&parts.uri);
     let mut sender = match connect_http_upstream(config, shutdown).await {
         Ok(sender) => sender,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP connect failed");
+            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -166,7 +170,7 @@ async fn proxy_http_streaming(
         }
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP request failed");
+            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
@@ -179,6 +183,49 @@ fn is_idempotent_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+fn should_buffer_idempotent_body(
+    headers: &http::HeaderMap,
+    body: &Incoming,
+    max_bytes: usize,
+) -> bool {
+    if let Some(cl) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > max_bytes as u64
+    {
+        return false;
+    }
+    body.size_hint().lower() <= max_bytes as u64
+}
+
+#[derive(Debug)]
+enum BodyCollectError {
+    TooLarge,
+    Read(String),
+}
+
+async fn collect_body_bounded<B>(mut body: B, max_bytes: usize) -> Result<Bytes, BodyCollectError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    if body.size_hint().lower() > max_bytes as u64 {
+        return Err(BodyCollectError::TooLarge);
+    }
+    let mut out = BytesMut::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| BodyCollectError::Read(err.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max_bytes {
+                return Err(BodyCollectError::TooLarge);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(out.freeze())
+}
+
 async fn proxy_idempotent_http(
     parts: http::request::Parts,
     body: Incoming,
@@ -186,11 +233,24 @@ async fn proxy_idempotent_http(
     metrics: &Metrics,
     mut shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
-    let body_bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) => {
+    let redacted_uri = redact_uri(&parts.uri);
+    let body_bytes = match collect_body_bounded(body, config.max_http_retry_body_bytes).await {
+        Ok(bytes) => bytes,
+        Err(BodyCollectError::TooLarge) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, "failed reading downstream HTTP request body");
+            warn!(
+                uri = %redacted_uri,
+                max_bytes = config.max_http_retry_body_bytes,
+                "idempotent HTTP request body exceeded retry buffer cap"
+            );
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large\n".to_string(),
+            );
+        }
+        Err(BodyCollectError::Read(err)) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, uri = %redacted_uri, "failed reading downstream HTTP request body");
             return text_response(
                 StatusCode::BAD_REQUEST,
                 "invalid request body\n".to_string(),
@@ -210,7 +270,7 @@ async fn proxy_idempotent_http(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(upstream = %config.upstream.authority, "upstream HTTP handover retry timed out");
+            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP handover retry timed out");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -223,7 +283,7 @@ async fn proxy_idempotent_http(
             Ok(sender) => sender,
             Err(err) => {
                 metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP connect failed");
+                warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     "upstream unavailable\n".to_string(),
@@ -242,7 +302,7 @@ async fn proxy_idempotent_http(
             Ok(req) => req,
             Err(err) => {
                 metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                warn!(error = %err, "failed to build upstream HTTP request");
+                warn!(error = %err, uri = %redacted_uri, "failed to build upstream HTTP request");
                 return text_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "request build error\n".to_string(),
@@ -260,7 +320,7 @@ async fn proxy_idempotent_http(
                 let now = Instant::now();
                 if now >= deadline {
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP request failed after retries");
+                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed after retries");
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream request error\n".to_string(),
@@ -538,5 +598,20 @@ mod tests {
             "t3-hq0.t3-cluster.svc.cluster.local:3773"
         );
         assert!(empty.get("x-forwarded-host").is_none());
+    }
+
+    #[tokio::test]
+    async fn collect_body_bounded_enforces_limit() {
+        let small = Full::new(Bytes::from_static(b"hello"));
+        let collected = collect_body_bounded(small, 5)
+            .await
+            .expect("body within limit succeeds");
+        assert_eq!(collected, Bytes::from_static(b"hello"));
+
+        let oversized = Full::new(Bytes::from_static(b"hello!"));
+        assert!(matches!(
+            collect_body_bounded(oversized, 5).await,
+            Err(BodyCollectError::TooLarge)
+        ));
     }
 }

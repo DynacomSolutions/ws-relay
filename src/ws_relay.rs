@@ -53,6 +53,60 @@ impl Drop for ActiveWsGuard {
     }
 }
 
+/// Redacts all query parameter values (and userinfo/fragment if present) from a URI string so
+/// secrets like `wsTicket`, `dpop`, `token`, `auth`, `key`, and `secret` never appear in logs.
+pub fn redact_uri_str(raw: &str) -> String {
+    let (without_frag, frag) = match raw.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (raw, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+
+    // Strip any userinfo (`user:pass@host`) from authority if present.
+    let safe_base = if let Some((scheme, rest)) = base.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            format!("{scheme}://[REDACTED]@{host_port}{path}")
+        } else {
+            base.to_string()
+        }
+    } else {
+        base.to_string()
+    };
+
+    let mut out = safe_base;
+    if let Some(q) = query {
+        let mut redacted_pairs = Vec::new();
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if let Some((key, _val)) = pair.split_once('=') {
+                redacted_pairs.push(format!("{key}=[REDACTED]"));
+            } else {
+                redacted_pairs.push("[REDACTED]".to_string());
+            }
+        }
+        if !redacted_pairs.is_empty() {
+            out.push('?');
+            out.push_str(&redacted_pairs.join("&"));
+        }
+    }
+    if frag.is_some() {
+        out.push_str("#[REDACTED]");
+    }
+    out
+}
+
+/// Redacts query parameter values from an `http::Uri` for safe logging.
+pub fn redact_uri(uri: &http::Uri) -> String {
+    redact_uri_str(&uri.to_string())
+}
+
 #[derive(Clone)]
 struct UpstreamConnectSpec {
     socket_addr: String,
@@ -61,27 +115,63 @@ struct UpstreamConnectSpec {
 }
 
 impl UpstreamConnectSpec {
-    fn has_persistent_credential(&self) -> bool {
+    fn has_cookie_auth(&self) -> bool {
+        self.forwarded_headers
+            .iter()
+            .any(|(name, val)| name.as_str() == "cookie" && !val.is_empty())
+    }
+
+    fn has_authorization_header(&self) -> bool {
+        self.forwarded_headers
+            .iter()
+            .any(|(name, val)| name.as_str() == "authorization" && !val.is_empty())
+    }
+
+    fn has_bearer_auth(&self) -> bool {
         self.forwarded_headers.iter().any(|(name, val)| {
-            let lower = name.as_str();
-            if lower == "cookie" {
-                return !val.is_empty();
-            }
-            if lower == "authorization" {
-                return val
+            name.as_str() == "authorization"
+                && val
                     .to_str()
                     .ok()
-                    .is_some_and(|s| s.len() > 7 && s[..7].eq_ignore_ascii_case("bearer "));
-            }
-            false
+                    .is_some_and(|s| s.len() > 7 && s[..7].eq_ignore_ascii_case("bearer "))
         })
+    }
+
+    fn has_dpop_auth_header(&self) -> bool {
+        self.forwarded_headers.iter().any(|(name, val)| {
+            (name.as_str() == "authorization"
+                && val
+                    .to_str()
+                    .ok()
+                    .is_some_and(|s| s.len() > 5 && s[..5].eq_ignore_ascii_case("dpop ")))
+                || (name.as_str() == "dpop" && !val.is_empty())
+        })
+    }
+
+    fn has_persistent_credential(&self) -> bool {
+        self.has_cookie_auth() || self.has_bearer_auth() || self.has_dpop_auth_header()
+    }
+
+    fn redacted_uri(&self) -> String {
+        redact_uri_str(&self.ws_uri)
     }
 
     fn prepare_for_reconnect(&mut self) {
         if !self.has_persistent_credential() {
             return;
         }
-        self.ws_uri = strip_query_params(&self.ws_uri, &["wsTicket", "dpop"]);
+        // Only strip `dpop` when Cookie session auth is present and NO Authorization/DPoP header
+        // is used (so Cookie-only reconnects drop the expired ticket and its one-shot proof).
+        // When `Authorization: Bearer ...` or `Authorization: DPoP ...` is present, keep `dpop`
+        // intact because proof-bound credentials require it on reconnect.
+        if self.has_cookie_auth()
+            && !self.has_authorization_header()
+            && !self.has_dpop_auth_header()
+        {
+            self.ws_uri = strip_query_params(&self.ws_uri, &["wsTicket", "dpop"]);
+        } else {
+            self.ws_uri = strip_query_params(&self.ws_uri, &["wsTicket"]);
+        }
     }
 }
 
@@ -166,15 +256,14 @@ pub async fn handle_websocket_upgrade(
     {
         Ok(pair) => pair,
         Err(err) => {
-            warn!(error = %err, upstream = %spec.ws_uri, "initial upstream websocket connect failed");
+            warn!(error = %err, upstream = %spec.redacted_uri(), "initial upstream websocket connect failed");
             return text_response(StatusCode::BAD_GATEWAY, "upstream websocket unavailable\n");
         }
     };
 
-    // Strip any short-lived single-use/expiring `wsTicket` query param on subsequent handover
-    // reconnects ONLY when a persistent credential (Cookie or Bearer Authorization header) is also
-    // present, so reconnects after >5 minutes authenticate with the long-lived session credential
-    // instead of failing 401 on an expired wsTicket.
+    // Strip short-lived `wsTicket` on subsequent handover reconnects when a persistent credential
+    // (Cookie or Authorization header) is present. Only strip `dpop` when Cookie-only auth is
+    // present; proof-bound Bearer/DPoP credentials retain `dpop`.
     spec.prepare_for_reconnect();
 
     let accept_key = derive_accept_key(client_key.as_bytes());
@@ -338,11 +427,12 @@ async fn connect_initial_upstream(
 fn build_upstream_ws_request(
     spec: &UpstreamConnectSpec,
 ) -> Result<tungstenite::handshake::client::Request, String> {
-    let mut request = spec
-        .ws_uri
-        .as_str()
-        .into_client_request()
-        .map_err(|err| format!("invalid upstream ws request '{}': {err}", spec.ws_uri))?;
+    let mut request = spec.ws_uri.as_str().into_client_request().map_err(|err| {
+        format!(
+            "invalid upstream ws request '{}': {err}",
+            spec.redacted_uri()
+        )
+    })?;
 
     for (name, value) in &spec.forwarded_headers {
         if name == HOST {
@@ -389,6 +479,7 @@ async fn run_relay_session(
         config.unrecord_matchers.clone(),
         config.record_key_field.as_deref(),
         config.max_recorded_frames,
+        config.max_recorded_bytes,
     );
     let mut buffer = FrameBuffer::new(config.max_buffer_frames, config.max_buffer_bytes);
 
@@ -453,15 +544,15 @@ async fn run_relay_session(
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
-                            info!(?frame, upstream = %spec.ws_uri, "upstream closed websocket; holding downstream open");
+                            info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket; holding downstream open");
                             break true;
                         }
                         None => {
-                            info!(upstream = %spec.ws_uri, "upstream websocket EOF; holding downstream open");
+                            info!(upstream = %spec.redacted_uri(), "upstream websocket EOF; holding downstream open");
                             break true;
                         }
                         Some(Err(err)) => {
-                            info!(error = %err, upstream = %spec.ws_uri, "upstream websocket error; holding downstream open");
+                            info!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket error; holding downstream open");
                             break true;
                         }
                     }
@@ -543,10 +634,10 @@ async fn reconnect_upstream(
                     metrics
                         .seamless_handovers_total
                         .fetch_add(1, Ordering::Relaxed);
-                    info!(upstream = %spec.ws_uri, "upstream websocket handover succeeded");
+                    info!(upstream = %spec.redacted_uri(), "upstream websocket handover succeeded");
                     return ReconnectOutcome::Reconnected(Box::new(new_upstream));
                 }
-                debug!(upstream = %spec.ws_uri, "replay or flush failed on fresh upstream; retrying");
+                debug!(upstream = %spec.redacted_uri(), "replay or flush failed on fresh upstream; retrying");
             }
             Some(Err(err)) if is_non_retryable_ws_handshake_error(&err) => {
                 // Explicit 4xx rejection from the new upstream (e.g. 401 expired wsTicket /
@@ -556,7 +647,7 @@ async fn reconnect_upstream(
                 metrics
                     .failed_handovers_total
                     .fetch_add(1, Ordering::Relaxed);
-                warn!(error = %err, upstream = %spec.ws_uri, "upstream websocket reconnect rejected with 4xx; closing downstream for immediate client re-auth");
+                warn!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket reconnect rejected with 4xx; closing downstream for immediate client re-auth");
                 let _ = downstream
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::Away,
@@ -602,7 +693,7 @@ async fn reconnect_upstream(
     metrics
         .failed_handovers_total
         .fetch_add(1, Ordering::Relaxed);
-    warn!(upstream = %spec.ws_uri, "upstream websocket reconnect timed out");
+    warn!(upstream = %spec.redacted_uri(), "upstream websocket reconnect timed out");
     let _ = downstream
         .send(Message::Close(Some(CloseFrame {
             code: CloseCode::Error,
@@ -773,8 +864,9 @@ mod tests {
     }
 
     #[test]
-    fn prepare_for_reconnect_strips_ws_ticket_when_cookie_or_bearer_present() {
-        let mut with_cookie = UpstreamConnectSpec {
+    fn prepare_for_reconnect_handles_cookie_bearer_dpop_and_ticket_only() {
+        // Cookie-only auth: strip both wsTicket and dpop so reconnect uses the long-lived Cookie.
+        let mut cookie_only = UpstreamConnectSpec {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&orchestrationProtocol=2&dpop=xyz"
                 .to_string(),
@@ -783,12 +875,51 @@ mod tests {
                 HeaderValue::from_static("t3_session=longlived"),
             )],
         };
-        with_cookie.prepare_for_reconnect();
+        cookie_only.prepare_for_reconnect();
         assert_eq!(
-            with_cookie.ws_uri,
+            cookie_only.ws_uri,
             "ws://t3-hq0:3773/ws?orchestrationProtocol=2"
         );
 
+        // Bearer + DPoP: strip wsTicket, but KEEP dpop because proof-bound Bearer credentials
+        // require the dpop proof on reconnect.
+        let mut bearer_with_dpop = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&dpop=proof-jwt&orchestrationProtocol=2"
+                .to_string(),
+            forwarded_headers: vec![(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer tok-long"),
+            )],
+        };
+        bearer_with_dpop.prepare_for_reconnect();
+        assert_eq!(
+            bearer_with_dpop.ws_uri,
+            "ws://t3-hq0:3773/ws?dpop=proof-jwt&orchestrationProtocol=2"
+        );
+
+        // Cookie + Authorization: Bearer (or DPoP): keep dpop because Authorization is present.
+        let mut cookie_and_bearer_dpop = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&dpop=proof-jwt".to_string(),
+            forwarded_headers: vec![
+                (
+                    http::header::COOKIE,
+                    HeaderValue::from_static("t3_session=longlived"),
+                ),
+                (
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_static("DPoP bound-token"),
+                ),
+            ],
+        };
+        cookie_and_bearer_dpop.prepare_for_reconnect();
+        assert_eq!(
+            cookie_and_bearer_dpop.ws_uri,
+            "ws://t3-hq0:3773/ws?dpop=proof-jwt"
+        );
+
+        // Bearer without dpop: strips wsTicket cleanly.
         let mut with_bearer = UpstreamConnectSpec {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def".to_string(),
@@ -800,16 +931,60 @@ mod tests {
         with_bearer.prepare_for_reconnect();
         assert_eq!(with_bearer.ws_uri, "ws://t3-hq0:3773/ws");
 
-        // Without Cookie or Bearer, keep wsTicket intact (e.g. short-lived ticket-only clients).
-        let mut ticket_only = UpstreamConnectSpec {
+        // wsTicket + dpop without Cookie or Authorization: keep both intact.
+        let mut ticket_and_dpop = UpstreamConnectSpec {
             socket_addr: "127.0.0.1:3773".to_string(),
-            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&orchestrationProtocol=2".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&dpop=proof-jwt&orchestrationProtocol=2"
+                .to_string(),
             forwarded_headers: vec![(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"))],
         };
-        ticket_only.prepare_for_reconnect();
+        ticket_and_dpop.prepare_for_reconnect();
         assert_eq!(
-            ticket_only.ws_uri,
-            "ws://t3-hq0:3773/ws?wsTicket=abc.def&orchestrationProtocol=2"
+            ticket_and_dpop.ws_uri,
+            "ws://t3-hq0:3773/ws?wsTicket=abc.def&dpop=proof-jwt&orchestrationProtocol=2"
         );
+    }
+
+    #[test]
+    fn redact_uri_strips_all_secret_query_values_userinfo_and_fragments() {
+        let raw = "ws://user:supersecret@t3-hq0:3773/ws?wsTicket=ticket-secret-123&dpop=eyJ.dpop.sig&token=tok-999&auth=a1&key=k2&secret=s3&custom=val4#frag-secret";
+        let redacted = redact_uri_str(raw);
+        assert_eq!(
+            redacted,
+            "ws://[REDACTED]@t3-hq0:3773/ws?wsTicket=[REDACTED]&dpop=[REDACTED]&token=[REDACTED]&auth=[REDACTED]&key=[REDACTED]&secret=[REDACTED]&custom=[REDACTED]#[REDACTED]"
+        );
+        for leaked in [
+            "supersecret",
+            "ticket-secret-123",
+            "eyJ.dpop.sig",
+            "tok-999",
+            "a1",
+            "k2",
+            "s3",
+            "val4",
+            "frag-secret",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "redacted URI leaked '{leaked}': {redacted}"
+            );
+        }
+
+        // Plain URI without query passes through intact.
+        let plain: http::Uri = "/api/v1/threads".parse().unwrap();
+        assert_eq!(redact_uri(&plain), "/api/v1/threads");
+
+        // Relative URI with sensitive query params.
+        let rel: http::Uri = "/ws?wsTicket=secret-ticket&dpop=secret-proof&bareflag"
+            .parse()
+            .unwrap();
+        let rel_redacted = redact_uri(&rel);
+        assert_eq!(
+            rel_redacted,
+            "/ws?wsTicket=[REDACTED]&dpop=[REDACTED]&[REDACTED]"
+        );
+        assert!(!rel_redacted.contains("secret-ticket"));
+        assert!(!rel_redacted.contains("secret-proof"));
+        assert!(!rel_redacted.contains("bareflag"));
     }
 }
