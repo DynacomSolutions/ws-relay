@@ -22,13 +22,23 @@ impl FrameMatcher {
             let (raw_path, expected) = rest
                 .split_once('=')
                 .ok_or_else(|| format!("json matcher must use 'json:<path>=<value>': '{spec}'"))?;
-            let path: Vec<String> = raw_path
-                .split('.')
-                .filter(|seg| !seg.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            if path.is_empty() {
-                return Err(format!("json matcher path cannot be empty: '{spec}'"));
+            if raw_path.is_empty()
+                || raw_path.starts_with('.')
+                || raw_path.ends_with('.')
+                || raw_path.contains("..")
+            {
+                return Err(format!("json matcher path is malformed: '{spec}'"));
+            }
+            if expected.is_empty() {
+                return Err(format!(
+                    "json matcher expected value cannot be empty: '{spec}'"
+                ));
+            }
+            let path: Vec<String> = raw_path.split('.').map(ToString::to_string).collect();
+            if path.iter().any(|seg| seg.trim().is_empty()) {
+                return Err(format!(
+                    "json matcher path contains empty segment: '{spec}'"
+                ));
             }
             return Ok(Self::JsonField {
                 path,
@@ -49,7 +59,7 @@ impl FrameMatcher {
                 _ => false,
             },
             Self::JsonField { path, expected } => {
-                let Some(root) = parsed_json else {
+                let Some(root) = parsed_json.filter(|v| v.is_object()) else {
                     return false;
                 };
                 let Some(val) = lookup_json_path(root, path) else {
@@ -91,6 +101,7 @@ pub enum ObserveOutcome {
 struct RecordedEntry {
     key: Option<String>,
     message: Message,
+    size: usize,
 }
 
 /// Records subscribe frames for replay after an upstream reconnect.
@@ -100,6 +111,8 @@ pub struct FrameRecorder {
     unrecord_matchers: Vec<FrameMatcher>,
     key_path: Option<Vec<String>>,
     max_recorded: usize,
+    max_recorded_bytes: usize,
+    total_recorded_bytes: usize,
     entries: Vec<RecordedEntry>,
 }
 
@@ -109,6 +122,7 @@ impl FrameRecorder {
         unrecord_matchers: Vec<FrameMatcher>,
         key_field: Option<&str>,
         max_recorded: usize,
+        max_recorded_bytes: usize,
     ) -> Self {
         let key_path = key_field.and_then(|raw| {
             let parts: Vec<String> = raw
@@ -123,6 +137,8 @@ impl FrameRecorder {
             unrecord_matchers,
             key_path,
             max_recorded: max_recorded.max(1),
+            max_recorded_bytes,
+            total_recorded_bytes: 0,
             entries: Vec::new(),
         }
     }
@@ -135,16 +151,25 @@ impl FrameRecorder {
             return ObserveOutcome::Ignored;
         }
 
-        let needs_json = self.key_path.is_some()
-            || self
-                .record_matchers
-                .iter()
-                .chain(self.unrecord_matchers.iter())
-                .any(|m| matches!(m, FrameMatcher::JsonField { .. }));
+        let size = message_byte_len(msg);
+        // Reject oversized frames before JSON parsing so a huge frame cannot cause
+        // unbounded parser allocations or memory spikes.
+        if self.max_recorded_bytes == 0 || size > self.max_recorded_bytes {
+            return ObserveOutcome::Ignored;
+        }
+
+        let has_json_matcher = self
+            .record_matchers
+            .iter()
+            .chain(self.unrecord_matchers.iter())
+            .any(|m| matches!(m, FrameMatcher::JsonField { .. }));
+        let needs_json = self.key_path.is_some() || has_json_matcher;
 
         let parsed_json = if needs_json {
             match msg {
-                Message::Text(text) => serde_json::from_str::<Value>(text).ok(),
+                Message::Text(text) => serde_json::from_str::<Value>(text)
+                    .ok()
+                    .filter(|v| v.is_object()),
                 _ => None,
             }
         } else {
@@ -157,10 +182,14 @@ impl FrameRecorder {
             .any(|m| m.matches(msg, parsed_json.as_ref()))
         {
             if let Some(key) = self.extract_key(parsed_json.as_ref()) {
-                self.entries
-                    .retain(|entry| entry.key.as_deref() != Some(key.as_str()));
+                self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
+            } else if self.key_path.is_some() {
+                // When a key field is configured, ignore unrecord frames missing a valid scalar key
+                // instead of wiping all subscriptions on a malformed frame.
+                return ObserveOutcome::Ignored;
             } else {
                 self.entries.clear();
+                self.total_recorded_bytes = 0;
             }
             return ObserveOutcome::Unrecorded;
         }
@@ -171,18 +200,30 @@ impl FrameRecorder {
             .any(|m| m.matches(msg, parsed_json.as_ref()))
         {
             let key = self.extract_key(parsed_json.as_ref());
+            if self.key_path.is_some() && key.is_none() {
+                // Reject subscription frames that do not carry a valid key when key-based
+                // deduplication is configured.
+                return ObserveOutcome::Ignored;
+            }
             if let Some(ref k) = key {
-                self.entries
-                    .retain(|entry| entry.key.as_deref() != Some(k.as_str()));
+                self.retain_entries(|entry| entry.key.as_deref() != Some(k.as_str()));
             } else {
-                self.entries.retain(|entry| entry.message != *msg);
+                self.retain_entries(|entry| entry.message != *msg);
             }
-            if self.entries.len() >= self.max_recorded {
-                self.entries.remove(0);
+            while self.entries.len() >= self.max_recorded
+                || self.total_recorded_bytes.saturating_add(size) > self.max_recorded_bytes
+            {
+                if self.entries.is_empty() {
+                    break;
+                }
+                let removed = self.entries.remove(0);
+                self.total_recorded_bytes = self.total_recorded_bytes.saturating_sub(removed.size);
             }
+            self.total_recorded_bytes += size;
             self.entries.push(RecordedEntry {
                 key,
                 message: msg.clone(),
+                size,
             });
             return ObserveOutcome::Recorded;
         }
@@ -194,12 +235,35 @@ impl FrameRecorder {
         self.entries.iter().map(|e| e.message.clone()).collect()
     }
 
+    pub fn total_recorded_bytes(&self) -> usize {
+        self.total_recorded_bytes
+    }
+
+    fn retain_entries<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&RecordedEntry) -> bool,
+    {
+        let mut total = 0usize;
+        self.entries.retain(|entry| {
+            if keep(entry) {
+                total += entry.size;
+                true
+            } else {
+                false
+            }
+        });
+        self.total_recorded_bytes = total;
+    }
+
     fn extract_key(&self, parsed_json: Option<&Value>) -> Option<String> {
         let path = self.key_path.as_ref()?;
         let root = parsed_json?;
+        if !root.is_object() {
+            return None;
+        }
         let val = lookup_json_path(root, path)?;
         match val {
-            Value::String(s) => Some(s.clone()),
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
             Value::Number(n) => Some(n.to_string()),
             Value::Bool(b) => Some(b.to_string()),
             _ => None,
@@ -284,7 +348,7 @@ mod tests {
     fn json_recorder_records_dedupes_and_clears_by_key() {
         let rec = FrameMatcher::parse("json:type=subscribe").unwrap();
         let unrec = FrameMatcher::parse("json:type=unsubscribe").unwrap();
-        let mut recorder = FrameRecorder::new(vec![rec], vec![unrec], Some("channel"), 16);
+        let mut recorder = FrameRecorder::new(vec![rec], vec![unrec], Some("channel"), 16, 262_144);
 
         let sub_a = Message::Text(r#"{"type":"subscribe","channel":"alpha"}"#.into());
         let sub_b = Message::Text(r#"{"type":"subscribe","channel":"beta"}"#.into());
@@ -304,7 +368,7 @@ mod tests {
     fn prefix_matcher_works_without_key_field() {
         let rec = FrameMatcher::parse("prefix:SUB ").unwrap();
         let unrec = FrameMatcher::parse("prefix:UNSUB").unwrap();
-        let mut recorder = FrameRecorder::new(vec![rec], vec![unrec], None, 16);
+        let mut recorder = FrameRecorder::new(vec![rec], vec![unrec], None, 16, 262_144);
 
         let sub = Message::Text("SUB room-1".into());
         let unsub = Message::Text("UNSUB room-1".into());
@@ -315,6 +379,89 @@ mod tests {
 
         assert_eq!(recorder.observe(&unsub), ObserveOutcome::Unrecorded);
         assert!(recorder.replay_frames().is_empty());
+        assert_eq!(recorder.total_recorded_bytes(), 0);
+    }
+
+    #[test]
+    fn recorder_enforces_total_byte_cap_and_evicts_oldest() {
+        let rec = FrameMatcher::parse("json:type=subscribe").unwrap();
+        let mut recorder = FrameRecorder::new(vec![rec], vec![], Some("ch"), 256, 80);
+
+        let f1 = Message::Text(r#"{"type":"subscribe","ch":"one","p":"123456"}"#.into()); // 44 bytes
+        let f2 = Message::Text(r#"{"type":"subscribe","ch":"two","p":"123456"}"#.into()); // 44 bytes
+        assert!(f1.len() <= 80);
+
+        assert_eq!(recorder.observe(&f1), ObserveOutcome::Recorded);
+        assert_eq!(recorder.total_recorded_bytes(), f1.len());
+
+        // Adding f2 exceeds 80 bytes so f1 must be evicted to stay within the cap.
+        assert_eq!(recorder.observe(&f2), ObserveOutcome::Recorded);
+        assert_eq!(recorder.replay_frames(), vec![f2.clone()]);
+        assert_eq!(recorder.total_recorded_bytes(), f2.len());
+        assert!(recorder.total_recorded_bytes() <= 80);
+
+        // A single frame larger than max_recorded_bytes is rejected and leaves existing entries intact.
+        let huge = Message::Text(
+            format!(
+                r#"{{"type":"subscribe","ch":"big","pad":"{}"}}"#,
+                "x".repeat(120)
+            )
+            .into(),
+        );
+        assert_eq!(recorder.observe(&huge), ObserveOutcome::Ignored);
+        assert_eq!(recorder.replay_frames(), vec![f2]);
+    }
+
+    #[test]
+    fn recorder_rejects_malformed_json_non_objects_and_missing_keys() {
+        let rec = FrameMatcher::parse("json:type=subscribe").unwrap();
+        let unrec = FrameMatcher::parse("json:type=unsubscribe").unwrap();
+        let mut recorder = FrameRecorder::new(vec![rec], vec![unrec], Some("channel"), 16, 4096);
+
+        // Seed one valid subscription.
+        let valid = Message::Text(r#"{"type":"subscribe","channel":"alpha"}"#.into());
+        assert_eq!(recorder.observe(&valid), ObserveOutcome::Recorded);
+
+        // Malformed JSON is ignored.
+        let malformed = Message::Text(r#"{"type":"subscribe","channel":"#.into());
+        assert_eq!(recorder.observe(&malformed), ObserveOutcome::Ignored);
+
+        // Non-object JSON (array / primitive) is ignored.
+        let array = Message::Text(r#"[{"type":"subscribe","channel":"beta"}]"#.into());
+        assert_eq!(recorder.observe(&array), ObserveOutcome::Ignored);
+        let scalar = Message::Text(r#""subscribe""#.into());
+        assert_eq!(recorder.observe(&scalar), ObserveOutcome::Ignored);
+
+        // Binary frames do not match JSON matchers.
+        let binary = Message::Binary(br#"{"type":"subscribe","channel":"beta"}"#.to_vec().into());
+        assert_eq!(recorder.observe(&binary), ObserveOutcome::Ignored);
+
+        // Missing or empty key when key_field is configured is ignored (neither records nor wipes).
+        let missing_key = Message::Text(r#"{"type":"subscribe"}"#.into());
+        assert_eq!(recorder.observe(&missing_key), ObserveOutcome::Ignored);
+        let empty_key = Message::Text(r#"{"type":"subscribe","channel":""}"#.into());
+        assert_eq!(recorder.observe(&empty_key), ObserveOutcome::Ignored);
+        let unsub_missing_key = Message::Text(r#"{"type":"unsubscribe"}"#.into());
+        assert_eq!(
+            recorder.observe(&unsub_missing_key),
+            ObserveOutcome::Ignored
+        );
+
+        // Existing valid subscription remains untouched.
+        assert_eq!(recorder.replay_frames(), vec![valid]);
+    }
+
+    #[test]
+    fn matcher_parse_rejects_malformed_specs() {
+        assert!(FrameMatcher::parse("").is_err());
+        assert!(FrameMatcher::parse("prefix:").is_err());
+        assert!(FrameMatcher::parse("json:type").is_err());
+        assert!(FrameMatcher::parse("json:=subscribe").is_err());
+        assert!(FrameMatcher::parse("json:type=").is_err());
+        assert!(FrameMatcher::parse("json:.type=subscribe").is_err());
+        assert!(FrameMatcher::parse("json:type.=subscribe").is_err());
+        assert!(FrameMatcher::parse("json:a..b=subscribe").is_err());
+        assert!(FrameMatcher::parse("json:a.b=subscribe").is_ok());
     }
 
     #[test]
