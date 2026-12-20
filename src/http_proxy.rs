@@ -122,21 +122,6 @@ async fn proxy_http_streaming(
 ) -> Response<ProxyBody> {
     metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
 
-    // Retrying TCP connect + HTTP/1 client handshake before any request bytes are transmitted is
-    // safe for every HTTP method (including POST), so requests arriving during an upstream
-    // handover wait for the new backend instead of failing immediately with 502.
-    let mut sender = match connect_http_upstream(config, shutdown).await {
-        Ok(sender) => sender,
-        Err(err) => {
-            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP connect failed");
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream unavailable\n".to_string(),
-            );
-        }
-    };
-
     let (mut parts, body) = req.into_parts();
     sanitize_request_headers(&mut parts.headers, &config.upstream.authority, peer_addr);
 
@@ -148,6 +133,29 @@ async fn proxy_http_streaming(
     if let Ok(new_uri) = path_and_query.parse() {
         parts.uri = new_uri;
     }
+
+    // Idempotent methods (GET, HEAD, OPTIONS) can safely retry when a dying upstream accepts TCP
+    // right before SIGTERM and drops the connection mid-request (connection closed before message
+    // completed / reset). Buffer empty/small bodies for idempotent methods so the request can be
+    // re-dispatched across the handover window with zero 502s.
+    if is_idempotent_method(&parts.method) {
+        return proxy_idempotent_http(parts, body, config, metrics, shutdown).await;
+    }
+
+    // For non-idempotent methods (POST/PUT/PATCH/DELETE), retrying TCP connect + HTTP/1 client
+    // handshake before any request bytes are transmitted is always safe; once bytes are written
+    // we do not blindly replay a mutation.
+    let mut sender = match connect_http_upstream(config, shutdown).await {
+        Ok(sender) => sender,
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP connect failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream unavailable\n".to_string(),
+            );
+        }
+    };
 
     let upstream_req = Request::from_parts(parts, body);
     match sender.send_request(upstream_req).await {
@@ -164,6 +172,161 @@ async fn proxy_http_streaming(
                 "upstream request error\n".to_string(),
             )
         }
+    }
+}
+
+fn is_idempotent_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+async fn proxy_idempotent_http(
+    parts: http::request::Parts,
+    body: Incoming,
+    config: &RuntimeConfig,
+    metrics: &Metrics,
+    mut shutdown: watch::Receiver<bool>,
+) -> Response<ProxyBody> {
+    let body_bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, "failed reading downstream HTTP request body");
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "invalid request body\n".to_string(),
+            );
+        }
+    };
+
+    let deadline = Instant::now() + config.reconnect_timeout;
+    let mut delay = config.reconnect_initial;
+
+    loop {
+        if *shutdown.borrow() {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            return text_response(StatusCode::BAD_GATEWAY, "relay shutting down\n".to_string());
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(upstream = %config.upstream.authority, "upstream HTTP handover retry timed out");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream unavailable\n".to_string(),
+            );
+        }
+
+        let mut sender = match connect_http_upstream_buffered(config, deadline, shutdown.clone())
+            .await
+        {
+            Ok(sender) => sender,
+            Err(err) => {
+                metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP connect failed");
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream unavailable\n".to_string(),
+                );
+            }
+        };
+
+        let mut req_builder = Request::builder()
+            .method(parts.method.clone())
+            .uri(parts.uri.clone())
+            .version(parts.version);
+        if let Some(headers) = req_builder.headers_mut() {
+            *headers = parts.headers.clone();
+        }
+        let upstream_req = match req_builder.body(Full::new(body_bytes.clone())) {
+            Ok(req) => req,
+            Err(err) => {
+                metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                warn!(error = %err, "failed to build upstream HTTP request");
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "request build error\n".to_string(),
+                );
+            }
+        };
+
+        match sender.send_request(upstream_req).await {
+            Ok(resp) => {
+                let (mut resp_parts, resp_body) = resp.into_parts();
+                strip_hop_by_hop_headers(&mut resp_parts.headers);
+                return Response::from_parts(resp_parts, resp_body.boxed());
+            }
+            Err(err) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                    warn!(error = %err, upstream = %config.upstream.authority, "upstream HTTP request failed after retries");
+                    return text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream request error\n".to_string(),
+                    );
+                }
+                let sleep_for = delay.min(deadline - now);
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_for) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                            return text_response(
+                                StatusCode::BAD_GATEWAY,
+                                "relay shutting down\n".to_string(),
+                            );
+                        }
+                    }
+                }
+                delay = (delay * 2).min(config.reconnect_max);
+            }
+        }
+    }
+}
+
+async fn connect_http_upstream_buffered(
+    config: &RuntimeConfig,
+    deadline: Instant,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
+    let addr = config.upstream.socket_addr_string();
+    let mut delay = config.reconnect_initial;
+
+    loop {
+        if *shutdown.borrow() {
+            return Err("relay shutting down".to_string());
+        }
+        let last_err = match TcpStream::connect(&addr).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                    Ok((sender, conn)) => {
+                        tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        return Ok(sender);
+                    }
+                    Err(err) => format!("http1 handshake failed: {err}"),
+                }
+            }
+            Err(err) => format!("tcp connect to {addr} failed: {err}"),
+        };
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err);
+        }
+        let sleep_for = delay.min(deadline - now);
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Err("relay shutting down".to_string());
+                }
+            }
+        }
+        delay = (delay * 2).min(config.reconnect_max);
     }
 }
 

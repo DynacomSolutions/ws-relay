@@ -856,6 +856,156 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
     let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
 }
 
+#[tokio::test]
+async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
+    use tokio::io::AsyncWriteExt;
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    // First listener accepts the TCP connection and immediately closes it without replying,
+    // simulating a dying backend pod closing sockets right as SIGTERM arrives.
+    let dying_listener = TcpListener::bind(upstream_addr).await.unwrap();
+    let dying_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = dying_listener.accept().await {
+            let _ = stream.shutdown().await;
+            drop(stream);
+        }
+        drop(dying_listener);
+        // Simulate a 300 ms handover gap before the replacement pod binds the address.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let replacement = TcpListener::bind(upstream_addr).await.unwrap();
+        if let Ok((stream, _)) = replacement.accept().await {
+            let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                let body = format!("recovered:{}", req.uri());
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap(),
+                )
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(3),
+        http_get(relay_addr, "/.well-known/t3/environment"),
+    )
+    .await
+    .expect("GET retry timeout");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "recovered:/.well-known/t3/environment");
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_http_errors_total 0"),
+        "expected 0 HTTP errors after transparent handover retry:\n{metrics_body}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), dying_task).await;
+}
+
+#[tokio::test]
+async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let (rx_a_tx, _rx_a_rx) = mpsc::unbounded_channel();
+    let upstream_a = MockWsUpstream::start(upstream_addr, "A", rx_a_tx).await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 30_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    let (mut client_ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws?wsTicket=expired"))
+            .await
+            .expect("initial connect");
+
+    upstream_a.stop().await;
+
+    // Replacement server responds 401 Unauthorized to the expired ticket.
+    let reject_listener = TcpListener::bind(upstream_addr).await.unwrap();
+    let reject_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = reject_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    // Downstream must close promptly (<< 30s reconnect_timeout) so client can re-mint a fresh ticket.
+    let frame = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("must not wait for 30s reconnect_timeout on 401");
+    assert!(
+        matches!(frame, Some(Ok(Message::Close(_))) | None),
+        "expected close frame on 401, got: {frame:?}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), reject_task).await;
+}
+
 struct MpscFrameStream(mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>);
 
 fn tokio_stream_from_mpsc(
