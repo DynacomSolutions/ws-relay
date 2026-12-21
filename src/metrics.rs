@@ -10,6 +10,9 @@ pub struct Metrics {
     pub seamless_handovers_total: AtomicU64,
     pub failed_handovers_total: AtomicU64,
     pub buffered_drops_total: AtomicU64,
+    pub hold_app_pongs_total: AtomicU64,
+    pub ws_ticket_remints_total: AtomicU64,
+    pub ws_ticket_remint_failures_total: AtomicU64,
     pub http_requests_total: AtomicU64,
     pub http_errors_total: AtomicU64,
 }
@@ -81,6 +84,42 @@ impl Metrics {
             out,
             "ws_relay_buffered_drops_total {}",
             self.buffered_drops_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_hold_app_pongs_total Total application-level pong frames synthesized during handover."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_hold_app_pongs_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_hold_app_pongs_total {}",
+            self.hold_app_pongs_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_ws_ticket_remints_total Total WebSocket tickets successfully re-minted on upstream reconnect."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_ws_ticket_remints_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_ws_ticket_remints_total {}",
+            self.ws_ticket_remints_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_ws_ticket_remint_failures_total Total WebSocket ticket re-mint attempts that failed."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ws_relay_ws_ticket_remint_failures_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "ws_relay_ws_ticket_remint_failures_total {}",
+            self.ws_ticket_remint_failures_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

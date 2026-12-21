@@ -39,6 +39,16 @@ readyPath: "/readyz"
 metricsPath: "/metrics"
 upstreamReadyPath: ""
 
+appPingMatch: ""
+appPongFrame: ""
+
+wsTicketMintPath: []
+wsTicketQueryParam: "wsTicket"
+wsTicketResponseField: "ticket"
+wsTicketCacheMaxEntries: 1024
+wsTicketPendingTtlSecs: 300
+wsTicketMaxResponseBytes: 65536
+
 logLevel: "info"
 
 strategy:

@@ -2,9 +2,11 @@ pub mod config;
 pub mod http_proxy;
 pub mod metrics;
 pub mod recorder;
+pub mod ticket_store;
 pub mod ws_relay;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -17,17 +19,60 @@ use tracing::{debug, info, warn};
 use crate::config::RuntimeConfig;
 use crate::http_proxy::handle_request;
 use crate::metrics::Metrics;
+use crate::ticket_store::WsTicketStore;
 
 /// Runs the ws-relay server on the given listener until shutdown is signalled.
 pub async fn serve(
     config: RuntimeConfig,
     listener: TcpListener,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let ticket_store = config.ws_ticket_mint.as_ref().map(|mint_cfg| {
+        Arc::new(WsTicketStore::new(
+            mint_cfg.cache_max_entries,
+            mint_cfg.pending_ttl,
+        ))
+    });
+    serve_with_ticket_store(config, listener, shutdown_rx, ticket_store).await
+}
+
+/// Runs the ws-relay server using a caller-provided optional [`WsTicketStore`].
+pub async fn serve_with_ticket_store(
+    config: RuntimeConfig,
+    listener: TcpListener,
     mut shutdown_rx: watch::Receiver<bool>,
+    ticket_store: Option<Arc<WsTicketStore>>,
 ) -> std::io::Result<()> {
     let config = Arc::new(config);
     let metrics = Arc::new(Metrics::default());
     let mut connections = JoinSet::new();
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
+
+    let sweep_task =
+        if let (Some(mint_cfg), Some(store)) = (&config.ws_ticket_mint, ticket_store.as_ref()) {
+            let store = Arc::clone(store);
+            let interval = mint_cfg
+                .pending_ttl
+                .min(Duration::from_secs(60))
+                .max(Duration::from_secs(1));
+            let mut sweep_shutdown = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {
+                            let _ = store.prune_expired();
+                        }
+                        _ = sweep_shutdown.changed() => {
+                            if *sweep_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
     info!(
         listen = %listener.local_addr()?,
@@ -49,6 +94,7 @@ pub async fn serve(
                         let _ = stream.set_nodelay(true);
                         let cfg = Arc::clone(&config);
                         let m = Arc::clone(&metrics);
+                        let ts = ticket_store.clone();
                         let mut conn_shutdown = shutdown_rx.clone();
                         let svc_shutdown = shutdown_rx.clone();
                         let conn_drain = drain_tx.clone();
@@ -61,6 +107,7 @@ pub async fn serve(
                                     peer_addr,
                                     Arc::clone(&cfg),
                                     Arc::clone(&m),
+                                    ts.clone(),
                                     svc_shutdown.clone(),
                                     conn_drain.clone(),
                                 )
@@ -96,6 +143,9 @@ pub async fn serve(
     }
 
     while connections.join_next().await.is_some() {}
+    if let Some(task) = sweep_task {
+        let _ = task.await;
+    }
     drop(drain_tx);
     let _ = drain_rx.recv().await;
     info!("ws-relay drained cleanly");

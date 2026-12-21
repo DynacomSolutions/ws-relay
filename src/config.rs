@@ -3,7 +3,9 @@ use http::Uri;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::recorder::FrameMatcher;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::recorder::{AppPingMatcher, AppPingPongConfig, FrameMatcher};
 
 /// Lightweight native Rust WebSocket and HTTP relay for zero-downtime backend rollouts.
 #[derive(Debug, Clone, Parser)]
@@ -99,6 +101,69 @@ pub struct Config {
     /// Optional upstream HTTP path probed by the readiness endpoint.
     #[arg(long, env = "WS_RELAY_UPSTREAM_READY_PATH")]
     pub upstream_ready_path: Option<String>,
+
+    /// Optional matcher for application-level WebSocket ping frames answered during handover.
+    /// Accepts exact text/JSON (for example `{"_tag":"Ping"}`), `exact:<text>`, `prefix:<text>`,
+    /// or `json:<dot.path>=<value>`. Must be paired with `--app-pong-frame`.
+    #[arg(long, alias = "app-ping-frame", env = "WS_RELAY_APP_PING_MATCH")]
+    pub app_ping_match: Option<String>,
+
+    /// Optional text frame sent back to downstream when `--app-ping-match` matches during handover
+    /// (for example `{"_tag":"Pong"}`). Must be paired with `--app-ping-match`.
+    #[arg(long, env = "WS_RELAY_APP_PONG_FRAME")]
+    pub app_pong_frame: Option<String>,
+
+    /// Optional HTTP POST path(s) whose successful JSON ticket responses are associated with the
+    /// caller's Authorization Bearer or Cookie header for re-minting during WebSocket handover
+    /// (for example `/api/auth/websocket-ticket/rpc`). Disabled when empty.
+    #[arg(
+        long = "ws-ticket-mint-path",
+        env = "WS_RELAY_WS_TICKET_MINT_PATH",
+        value_delimiter = ','
+    )]
+    pub ws_ticket_mint_path: Vec<String>,
+
+    /// Query parameter name carrying the short-lived WebSocket ticket when `--ws-ticket-mint-path`
+    /// is enabled.
+    #[arg(
+        long,
+        env = "WS_RELAY_WS_TICKET_QUERY_PARAM",
+        default_value = "wsTicket"
+    )]
+    pub ws_ticket_query_param: String,
+
+    /// JSON dot-path field containing the minted ticket string in `--ws-ticket-mint-path`
+    /// responses.
+    #[arg(
+        long,
+        env = "WS_RELAY_WS_TICKET_RESPONSE_FIELD",
+        default_value = "ticket"
+    )]
+    pub ws_ticket_response_field: String,
+
+    /// Maximum number of ticket-to-credential associations held in memory.
+    #[arg(
+        long,
+        env = "WS_RELAY_WS_TICKET_CACHE_MAX_ENTRIES",
+        default_value_t = 1024
+    )]
+    pub ws_ticket_cache_max_entries: usize,
+
+    /// Time-to-live in seconds for unclaimed minted WebSocket tickets in memory.
+    #[arg(
+        long,
+        env = "WS_RELAY_WS_TICKET_PENDING_TTL_SECS",
+        default_value_t = 300
+    )]
+    pub ws_ticket_pending_ttl_secs: u64,
+
+    /// Maximum bytes buffered when inspecting a mint HTTP response or capturing a mint POST body.
+    #[arg(
+        long,
+        env = "WS_RELAY_WS_TICKET_MAX_RESPONSE_BYTES",
+        default_value_t = 65_536
+    )]
+    pub ws_ticket_max_response_bytes: usize,
 }
 
 /// Parsed upstream connection details.
@@ -154,6 +219,23 @@ impl UpstreamTarget {
     }
 }
 
+/// Validated configuration for opt-in WebSocket ticket capture and re-minting on reconnect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsTicketMintConfig {
+    pub mint_paths: Vec<String>,
+    pub query_param: String,
+    pub response_field_path: Vec<String>,
+    pub cache_max_entries: usize,
+    pub pending_ttl: Duration,
+    pub max_response_bytes: usize,
+}
+
+impl WsTicketMintConfig {
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.mint_paths.iter().any(|p| p == path)
+    }
+}
+
 /// Validated runtime configuration shared across connections.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -175,9 +257,17 @@ pub struct RuntimeConfig {
     pub ready_path: String,
     pub metrics_path: String,
     pub upstream_ready_path: Option<String>,
+    pub app_ping_pong: Option<AppPingPongConfig>,
+    pub ws_ticket_mint: Option<WsTicketMintConfig>,
 }
 
 impl RuntimeConfig {
+    pub fn match_app_ping(&self, msg: &Message) -> Option<Message> {
+        self.app_ping_pong
+            .as_ref()
+            .and_then(|cfg| cfg.match_pong(msg))
+    }
+
     pub fn from_config(cfg: &Config) -> Result<Self, String> {
         let upstream = UpstreamTarget::parse(&cfg.upstream)?;
         let record_matchers = cfg
@@ -202,6 +292,88 @@ impl RuntimeConfig {
         {
             return Err("effect-stream matchers manage their own request IDs and cancellations and cannot mix with other matchers or keys".into());
         }
+
+        let app_ping_pong = match (&cfg.app_ping_match, &cfg.app_pong_frame) {
+            (None, None) => None,
+            (Some(match_spec), Some(pong_frame)) => {
+                let matcher = AppPingMatcher::parse(match_spec)?;
+                if pong_frame.is_empty() {
+                    return Err("--app-pong-frame cannot be empty".into());
+                }
+                Some(AppPingPongConfig {
+                    matcher,
+                    pong_frame: pong_frame.clone(),
+                })
+            }
+            _ => {
+                return Err(
+                    "both --app-ping-match and --app-pong-frame must be set together".into(),
+                );
+            }
+        };
+
+        let mint_paths: Vec<String> = cfg
+            .ws_ticket_mint_path
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let ws_ticket_mint = if mint_paths.is_empty() {
+            None
+        } else {
+            for path in &mint_paths {
+                if !path.starts_with('/')
+                    || path.contains('?')
+                    || path.contains('#')
+                    || path.chars().any(char::is_whitespace)
+                {
+                    return Err(format!(
+                        "--ws-ticket-mint-path must be a clean HTTP path starting with '/': '{path}'"
+                    ));
+                }
+            }
+            let query_param = cfg.ws_ticket_query_param.trim().to_string();
+            if query_param.is_empty()
+                || query_param.contains('=')
+                || query_param.contains('&')
+                || query_param.contains('?')
+                || query_param.contains('#')
+                || query_param.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "--ws-ticket-query-param is invalid: '{}'",
+                    cfg.ws_ticket_query_param
+                ));
+            }
+            let raw_field = cfg.ws_ticket_response_field.trim();
+            if raw_field.is_empty()
+                || raw_field.starts_with('.')
+                || raw_field.ends_with('.')
+                || raw_field.contains("..")
+            {
+                return Err(format!(
+                    "--ws-ticket-response-field is malformed: '{}'",
+                    cfg.ws_ticket_response_field
+                ));
+            }
+            let response_field_path: Vec<String> =
+                raw_field.split('.').map(ToString::to_string).collect();
+            if response_field_path.iter().any(|seg| seg.trim().is_empty()) {
+                return Err(format!(
+                    "--ws-ticket-response-field contains empty segment: '{}'",
+                    cfg.ws_ticket_response_field
+                ));
+            }
+            Some(WsTicketMintConfig {
+                mint_paths,
+                query_param,
+                response_field_path,
+                cache_max_entries: cfg.ws_ticket_cache_max_entries.max(1),
+                pending_ttl: Duration::from_secs(cfg.ws_ticket_pending_ttl_secs.max(1)),
+                max_response_bytes: cfg.ws_ticket_max_response_bytes.max(1),
+            })
+        };
+
         Ok(Self {
             upstream,
             record_matchers,
@@ -223,6 +395,122 @@ impl RuntimeConfig {
             ready_path: cfg.ready_path.clone(),
             metrics_path: cfg.metrics_path.clone(),
             upstream_ready_path: cfg.upstream_ready_path.clone(),
+            app_ping_pong,
+            ws_ticket_mint,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_ping_pong_config_requires_pair_and_non_empty_values() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        // Default unset succeeds with None.
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
+        assert!(cfg.app_ping_pong.is_none());
+        assert!(cfg.ws_ticket_mint.is_none());
+
+        // Setting both succeeds (both --app-ping-match and alias --app-ping-frame).
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--app-ping-match",
+            r#"{"_tag":"Ping"}"#,
+            "--app-pong-frame",
+            r#"{"_tag":"Pong"}"#,
+        ])))
+        .unwrap();
+        assert!(cfg.app_ping_pong.is_some());
+
+        let cfg_alias = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--app-ping-frame",
+            r#"{"_tag":"Ping"}"#,
+            "--app-pong-frame",
+            r#"{"_tag":"Pong"}"#,
+        ])))
+        .unwrap();
+        assert!(cfg_alias.app_ping_pong.is_some());
+
+        // Setting only one fails.
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter()
+                    .chain(["--app-ping-match", r#"{"_tag":"Ping"}"#]),
+            ))
+            .is_err()
+        );
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter()
+                    .chain(["--app-pong-frame", r#"{"_tag":"Pong"}"#]),
+            ))
+            .is_err()
+        );
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+                "--app-ping-match",
+                r#"{"_tag":"Ping"}"#,
+                "--app-pong-frame",
+                "",
+            ])))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ws_ticket_mint_config_validates_paths_param_and_field() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--ws-ticket-mint-path",
+            "/api/auth/websocket-ticket/rpc,/api/auth/websocket-ticket",
+            "--ws-ticket-query-param",
+            "wsTicket",
+            "--ws-ticket-response-field",
+            "ticket",
+        ])))
+        .unwrap();
+        let mint = cfg.ws_ticket_mint.unwrap();
+        assert_eq!(
+            mint.mint_paths,
+            vec![
+                "/api/auth/websocket-ticket/rpc",
+                "/api/auth/websocket-ticket"
+            ]
+        );
+        assert_eq!(mint.query_param, "wsTicket");
+        assert_eq!(mint.response_field_path, vec!["ticket"]);
+
+        // Invalid path (missing leading slash or contains query).
+        for bad_path in ["api/auth/ticket", "/api/auth/ticket?foo=1", "/bad path"] {
+            assert!(
+                RuntimeConfig::from_config(&Config::parse_from(
+                    base.into_iter().chain(["--ws-ticket-mint-path", bad_path]),
+                ))
+                .is_err()
+            );
+        }
+
+        // Invalid query param or response field.
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+                "--ws-ticket-mint-path",
+                "/api/auth/websocket-ticket/rpc",
+                "--ws-ticket-query-param",
+                "bad=key",
+            ])))
+            .is_err()
+        );
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+                "--ws-ticket-mint-path",
+                "/api/auth/websocket-ticket/rpc",
+                "--ws-ticket-response-field",
+                "data..ticket",
+            ])))
+            .is_err()
+        );
     }
 }

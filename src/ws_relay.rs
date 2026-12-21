@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -24,8 +25,12 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 use tracing::{debug, info, warn};
 
 use crate::config::RuntimeConfig;
+use crate::http_proxy::{RemintError, remint_ws_ticket_once};
 use crate::metrics::Metrics;
 use crate::recorder::{FrameBuffer, FrameRecorder, ObserveOutcome};
+use crate::ticket_store::{
+    TicketLease, WsTicketStore, extract_query_param, has_query_param, replace_query_param,
+};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
@@ -107,11 +112,11 @@ pub fn redact_uri(uri: &http::Uri) -> String {
     redact_uri_str(&uri.to_string())
 }
 
-#[derive(Clone)]
 struct UpstreamConnectSpec {
     socket_addr: String,
     ws_uri: String,
     forwarded_headers: Vec<(HeaderName, HeaderValue)>,
+    ticket_lease: Option<TicketLease>,
 }
 
 impl UpstreamConnectSpec {
@@ -156,21 +161,33 @@ impl UpstreamConnectSpec {
         redact_uri_str(&self.ws_uri)
     }
 
-    fn prepare_for_reconnect(&mut self) {
-        if !self.has_persistent_credential() {
+    fn prepare_for_reconnect(&mut self, ticket_query_param: Option<&str>) {
+        if self.has_persistent_credential() {
+            // Only strip `dpop` when Cookie session auth is present and NO Authorization/DPoP
+            // header is used (so Cookie-only reconnects drop the expired ticket and its one-shot
+            // proof). When `Authorization: Bearer ...` or `Authorization: DPoP ...` is present,
+            // keep `dpop` intact because proof-bound credentials require it on reconnect.
+            let mut drop_keys = vec!["wsTicket"];
+            if let Some(param) = ticket_query_param
+                && param != "wsTicket"
+            {
+                drop_keys.push(param);
+            }
+            if self.has_cookie_auth()
+                && !self.has_authorization_header()
+                && !self.has_dpop_auth_header()
+            {
+                drop_keys.push("dpop");
+            }
+            self.ws_uri = strip_query_params(&self.ws_uri, &drop_keys);
             return;
         }
-        // Only strip `dpop` when Cookie session auth is present and NO Authorization/DPoP header
-        // is used (so Cookie-only reconnects drop the expired ticket and its one-shot proof).
-        // When `Authorization: Bearer ...` or `Authorization: DPoP ...` is present, keep `dpop`
-        // intact because proof-bound credentials require it on reconnect.
-        if self.has_cookie_auth()
-            && !self.has_authorization_header()
-            && !self.has_dpop_auth_header()
-        {
-            self.ws_uri = strip_query_params(&self.ws_uri, &["wsTicket", "dpop"]);
-        } else {
-            self.ws_uri = strip_query_params(&self.ws_uri, &["wsTicket"]);
+
+        // When a stored mint credential lease is attached for re-minting on reconnect, strip the
+        // initial short-lived ticket from the base URI so an expired ticket is never replayed.
+        if self.ticket_lease.is_some() {
+            let param = ticket_query_param.unwrap_or("wsTicket");
+            self.ws_uri = strip_query_params(&self.ws_uri, &[param]);
         }
     }
 }
@@ -221,6 +238,7 @@ pub async fn handle_websocket_upgrade(
     peer_addr: SocketAddr,
     config: Arc<RuntimeConfig>,
     metrics: Arc<Metrics>,
+    ticket_store: Option<Arc<WsTicketStore>>,
     shutdown: watch::Receiver<bool>,
     drain_guard: mpsc::Sender<()>,
 ) -> Response<ProxyBody> {
@@ -245,6 +263,7 @@ pub async fn handle_websocket_upgrade(
         socket_addr: config.upstream.socket_addr_string(),
         ws_uri,
         forwarded_headers,
+        ticket_lease: None,
     };
 
     let (upstream_ws, upstream_resp) = match connect_initial_upstream(
@@ -261,10 +280,28 @@ pub async fn handle_websocket_upgrade(
         }
     };
 
+    if let (Some(mint_cfg), Some(store)) = (&config.ws_ticket_mint, ticket_store.as_ref())
+        && let Some(ticket) = extract_query_param(&spec.ws_uri, &mint_cfg.query_param)
+    {
+        if spec.has_persistent_credential()
+            || has_query_param(&spec.ws_uri, "dpop")
+            || spec.has_dpop_auth_header()
+        {
+            store.discard_pending(&ticket);
+        } else {
+            spec.ticket_lease = store.attach(&ticket);
+        }
+    }
+
     // Strip short-lived `wsTicket` on subsequent handover reconnects when a persistent credential
-    // (Cookie or Authorization header) is present. Only strip `dpop` when Cookie-only auth is
-    // present; proof-bound Bearer/DPoP credentials retain `dpop`.
-    spec.prepare_for_reconnect();
+    // (Cookie or Authorization header) or a re-mint lease is present. Only strip `dpop` when
+    // Cookie-only auth is present; proof-bound Bearer/DPoP credentials retain `dpop`.
+    spec.prepare_for_reconnect(
+        config
+            .ws_ticket_mint
+            .as_ref()
+            .map(|mint_cfg| mint_cfg.query_param.as_str()),
+    );
 
     let accept_key = derive_accept_key(client_key.as_bytes());
     let mut resp_builder = Response::builder()
@@ -424,17 +461,18 @@ async fn connect_initial_upstream(
     }
 }
 
-fn build_upstream_ws_request(
-    spec: &UpstreamConnectSpec,
+fn build_upstream_ws_request_for_uri(
+    ws_uri: &str,
+    forwarded_headers: &[(HeaderName, HeaderValue)],
 ) -> Result<tungstenite::handshake::client::Request, String> {
-    let mut request = spec.ws_uri.as_str().into_client_request().map_err(|err| {
+    let mut request = ws_uri.into_client_request().map_err(|err| {
         format!(
             "invalid upstream ws request '{}': {err}",
-            spec.redacted_uri()
+            redact_uri_str(ws_uri)
         )
     })?;
 
-    for (name, value) in &spec.forwarded_headers {
+    for (name, value) in forwarded_headers {
         if name == HOST {
             request.headers_mut().insert(HOST, value.clone());
         } else {
@@ -445,19 +483,116 @@ fn build_upstream_ws_request(
     Ok(request)
 }
 
-async fn connect_upstream_once(
+#[cfg(test)]
+fn build_upstream_ws_request(
     spec: &UpstreamConnectSpec,
+) -> Result<tungstenite::handshake::client::Request, String> {
+    build_upstream_ws_request_for_uri(&spec.ws_uri, &spec.forwarded_headers)
+}
+
+async fn connect_upstream_once_with_uri(
+    socket_addr: &str,
+    ws_uri: &str,
+    forwarded_headers: &[(HeaderName, HeaderValue)],
 ) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
-    let stream = TcpStream::connect(&spec.socket_addr)
+    let stream = TcpStream::connect(socket_addr)
         .await
-        .map_err(|err| format!("tcp connect to {} failed: {err}", spec.socket_addr))?;
+        .map_err(|err| format!("tcp connect to {socket_addr} failed: {err}"))?;
     let _ = stream.set_nodelay(true);
 
-    let request = build_upstream_ws_request(spec)?;
+    let request = build_upstream_ws_request_for_uri(ws_uri, forwarded_headers)?;
 
     client_async(request, stream)
         .await
         .map_err(|err| format!("upstream ws handshake failed: {err}"))
+}
+
+async fn connect_upstream_once(
+    spec: &UpstreamConnectSpec,
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+    connect_upstream_once_with_uri(&spec.socket_addr, &spec.ws_uri, &spec.forwarded_headers).await
+}
+
+enum UpstreamConnectError {
+    Retryable(String),
+    NonRetryable(String),
+}
+
+async fn connect_for_reconnect(
+    spec: &UpstreamConnectSpec,
+    config: &RuntimeConfig,
+    metrics: &Metrics,
+    remaining: Duration,
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), UpstreamConnectError> {
+    if let (Some(lease), Some(mint_cfg)) = (&spec.ticket_lease, &config.ws_ticket_mint) {
+        let mint_timeout = remaining.min(Duration::from_secs(5));
+        if mint_timeout.is_zero() {
+            return Err(UpstreamConnectError::Retryable(
+                "reconnect timeout elapsed before ticket re-mint".to_string(),
+            ));
+        }
+
+        let mint_result = tokio::time::timeout(
+            mint_timeout,
+            remint_ws_ticket_once(config, mint_cfg, lease.credential()),
+        )
+        .await;
+
+        let fresh_ticket = match mint_result {
+            Ok(Ok(ticket)) => {
+                metrics
+                    .ws_ticket_remints_total
+                    .fetch_add(1, Ordering::Relaxed);
+                ticket
+            }
+            Ok(Err(RemintError::Connect(err))) => {
+                return Err(UpstreamConnectError::Retryable(err));
+            }
+            Ok(Err(RemintError::NonRetryable(err))) => {
+                metrics
+                    .ws_ticket_remint_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(UpstreamConnectError::NonRetryable(err));
+            }
+            Ok(Err(RemintError::Retryable(err))) => {
+                metrics
+                    .ws_ticket_remint_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(UpstreamConnectError::Retryable(err));
+            }
+            Err(_) => {
+                metrics
+                    .ws_ticket_remint_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(UpstreamConnectError::Retryable(
+                    "upstream ticket mint timed out".to_string(),
+                ));
+            }
+        };
+
+        let fresh_uri = replace_query_param(&spec.ws_uri, &mint_cfg.query_param, &fresh_ticket);
+        return connect_upstream_once_with_uri(
+            &spec.socket_addr,
+            &fresh_uri,
+            &spec.forwarded_headers,
+        )
+        .await
+        .map_err(|err| {
+            if is_non_retryable_ws_handshake_error(&err) {
+                UpstreamConnectError::NonRetryable(err)
+            } else {
+                UpstreamConnectError::Retryable(err)
+            }
+        });
+    }
+
+    connect_upstream_once(spec).await.map_err(|err| {
+        if is_non_retryable_ws_handshake_error(&err) {
+            UpstreamConnectError::NonRetryable(err)
+        } else {
+            UpstreamConnectError::Retryable(err)
+        }
+    })
 }
 
 enum ReconnectOutcome {
@@ -514,7 +649,14 @@ async fn run_relay_session(
                             let outcome = recorder.observe(&msg);
                             if let Err(err) = upstream.send(msg.clone()).await {
                                 debug!(error = %err, "upstream send failed; starting handover");
-                                if outcome == ObserveOutcome::Ignored {
+                                if let Some(pong) = config.match_app_ping(&msg) {
+                                    metrics
+                                        .hold_app_pongs_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    if downstream.send(pong).await.is_err() {
+                                        return;
+                                    }
+                                } else if outcome == ObserveOutcome::Ignored {
                                     let dropped = buffer.push(msg);
                                     if dropped > 0 {
                                         metrics.buffered_drops_total.fetch_add(dropped, Ordering::Relaxed);
@@ -603,7 +745,8 @@ async fn reconnect_upstream(
             .upstream_reconnects_total
             .fetch_add(1, Ordering::Relaxed);
 
-        let connect_fut = connect_upstream_once(spec);
+        let attempt_remaining = deadline.saturating_duration_since(Instant::now());
+        let connect_fut = connect_for_reconnect(spec, config, metrics, attempt_remaining);
         tokio::pin!(connect_fut);
 
         let connect_result = loop {
@@ -619,7 +762,7 @@ async fn reconnect_upstream(
                     }
                 }
                 down_item = downstream.next() => {
-                    if !handle_downstream_during_handover(downstream, down_item, recorder, buffer, metrics).await {
+                    if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
                         return ReconnectOutcome::DownstreamClosed;
                     }
                 }
@@ -640,15 +783,15 @@ async fn reconnect_upstream(
                 }
                 debug!(upstream = %spec.redacted_uri(), "replay or flush failed on fresh upstream; retrying");
             }
-            Some(Err(err)) if is_non_retryable_ws_handshake_error(&err) => {
+            Some(Err(UpstreamConnectError::NonRetryable(err))) => {
                 // Explicit 4xx rejection from the new upstream (e.g. 401 expired wsTicket /
-                // replayed DPoP proof): retrying the exact same URL/headers will never succeed,
-                // so close downstream promptly to let the client re-mint a fresh ticket and
-                // reconnect instead of hanging for the full reconnect_timeout.
+                // revoked Bearer token / replayed DPoP proof): retrying the exact same credentials
+                // will never succeed, so close downstream promptly to let the client re-auth
+                // instead of hanging for the full reconnect_timeout.
                 metrics
                     .failed_handovers_total
                     .fetch_add(1, Ordering::Relaxed);
-                warn!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket reconnect rejected with 4xx; closing downstream for immediate client re-auth");
+                warn!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket reconnect rejected; closing downstream for immediate client re-auth");
                 let _ = downstream
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::Away,
@@ -657,7 +800,10 @@ async fn reconnect_upstream(
                     .await;
                 return ReconnectOutcome::DownstreamClosed;
             }
-            _ => {}
+            Some(Err(UpstreamConnectError::Retryable(err))) => {
+                debug!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket reconnect attempt failed; retrying");
+            }
+            None => {}
         }
 
         let now = Instant::now();
@@ -683,7 +829,7 @@ async fn reconnect_upstream(
                     }
                 }
                 down_item = downstream.next() => {
-                    if !handle_downstream_during_handover(downstream, down_item, recorder, buffer, metrics).await {
+                    if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
                         return ReconnectOutcome::DownstreamClosed;
                     }
                 }
@@ -707,6 +853,7 @@ async fn reconnect_upstream(
 async fn handle_downstream_during_handover(
     downstream: &mut DownstreamWs,
     item: Option<Result<Message, tungstenite::Error>>,
+    config: &RuntimeConfig,
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
     metrics: &Metrics,
@@ -719,6 +866,10 @@ async fn handle_downstream_during_handover(
             false
         }
         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+            if let Some(pong) = config.match_app_ping(&msg) {
+                metrics.hold_app_pongs_total.fetch_add(1, Ordering::Relaxed);
+                return downstream.send(pong).await.is_ok();
+            }
             if recorder.observe(&msg) == ObserveOutcome::Ignored {
                 let dropped = buffer.push(msg);
                 if dropped > 0 {
@@ -795,6 +946,7 @@ mod tests {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
             forwarded_headers: forwarded,
+            ticket_lease: None,
         };
         let req = build_upstream_ws_request(&spec).expect("build ws request");
 
@@ -833,6 +985,7 @@ mod tests {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
             forwarded_headers: forwarded,
+            ticket_lease: None,
         };
         let req = build_upstream_ws_request(&spec).expect("build ws request");
 
@@ -851,6 +1004,7 @@ mod tests {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
             forwarded_headers: forwarded,
+            ticket_lease: None,
         };
         let req = build_upstream_ws_request(&spec).expect("build ws request");
 
@@ -875,8 +1029,9 @@ mod tests {
                 http::header::COOKIE,
                 HeaderValue::from_static("t3_session=longlived"),
             )],
+            ticket_lease: None,
         };
-        cookie_only.prepare_for_reconnect();
+        cookie_only.prepare_for_reconnect(None);
         assert_eq!(
             cookie_only.ws_uri,
             "ws://t3-hq0:3773/ws?orchestrationProtocol=2"
@@ -892,8 +1047,9 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_static("Bearer tok-long"),
             )],
+            ticket_lease: None,
         };
-        bearer_with_dpop.prepare_for_reconnect();
+        bearer_with_dpop.prepare_for_reconnect(None);
         assert_eq!(
             bearer_with_dpop.ws_uri,
             "ws://t3-hq0:3773/ws?dpop=proof-jwt&orchestrationProtocol=2"
@@ -913,8 +1069,9 @@ mod tests {
                     HeaderValue::from_static("DPoP bound-token"),
                 ),
             ],
+            ticket_lease: None,
         };
-        cookie_and_bearer_dpop.prepare_for_reconnect();
+        cookie_and_bearer_dpop.prepare_for_reconnect(None);
         assert_eq!(
             cookie_and_bearer_dpop.ws_uri,
             "ws://t3-hq0:3773/ws?dpop=proof-jwt"
@@ -928,8 +1085,9 @@ mod tests {
                 http::header::AUTHORIZATION,
                 HeaderValue::from_static("Bearer tok-long"),
             )],
+            ticket_lease: None,
         };
-        with_bearer.prepare_for_reconnect();
+        with_bearer.prepare_for_reconnect(None);
         assert_eq!(with_bearer.ws_uri, "ws://t3-hq0:3773/ws");
 
         // wsTicket + dpop without Cookie or Authorization: keep both intact.
@@ -938,12 +1096,44 @@ mod tests {
             ws_uri: "ws://t3-hq0:3773/ws?wsTicket=abc.def&dpop=proof-jwt&orchestrationProtocol=2"
                 .to_string(),
             forwarded_headers: vec![(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"))],
+            ticket_lease: None,
         };
-        ticket_and_dpop.prepare_for_reconnect();
+        ticket_and_dpop.prepare_for_reconnect(None);
         assert_eq!(
             ticket_and_dpop.ws_uri,
             "ws://t3-hq0:3773/ws?wsTicket=abc.def&dpop=proof-jwt&orchestrationProtocol=2"
         );
+
+        // Ticket lease attached (no persistent WS headers): strip stale wsTicket so reconnect
+        // always re-mints a fresh ticket and never replays the old one.
+        let store = Arc::new(WsTicketStore::new(8, Duration::from_secs(60)));
+        let mut mint_headers = http::HeaderMap::new();
+        mint_headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-desktop"),
+        );
+        let cred = crate::ticket_store::MintCredential::from_http_request(
+            &"/api/auth/websocket-ticket/rpc".parse().unwrap(),
+            &mint_headers,
+            Bytes::new(),
+        )
+        .unwrap();
+        store.insert("old-ticket".to_string(), cred);
+        let lease = store.attach("old-ticket").unwrap();
+
+        let mut ticket_leased = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq0:3773/ws?wsTicket=old-ticket&orchestrationProtocol=2".to_string(),
+            forwarded_headers: vec![(HOST, HeaderValue::from_static("t3.hq0.dynacom.dev"))],
+            ticket_lease: Some(lease),
+        };
+        ticket_leased.prepare_for_reconnect(Some("wsTicket"));
+        assert_eq!(
+            ticket_leased.ws_uri,
+            "ws://t3-hq0:3773/ws?orchestrationProtocol=2"
+        );
+        drop(ticket_leased);
+        assert!(store.is_empty());
     }
 
     #[test]

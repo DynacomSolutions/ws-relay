@@ -51,6 +51,14 @@ Every CLI flag also accepts an environment variable:
 | `--ready-path` | `WS_RELAY_READY_PATH` | `/readyz` | Readiness probe path |
 | `--metrics-path` | `WS_RELAY_METRICS_PATH` | `/metrics` | Prometheus metrics path |
 | `--upstream-ready-path` | `WS_RELAY_UPSTREAM_READY_PATH` | unset | Optional upstream HTTP path probed by `/readyz` |
+| `--app-ping-match` (`--app-ping-frame`) | `WS_RELAY_APP_PING_MATCH` | unset | Optional matcher for hold-window application Ping text frames (`{"_tag":"Ping"}`, `exact:<text>`, `prefix:<text>`, or `json:<dot.path>=<value>`) |
+| `--app-pong-frame` | `WS_RELAY_APP_PONG_FRAME` | unset | Optional text frame returned to downstream when `--app-ping-match` matches during handover |
+| `--ws-ticket-mint-path` | `WS_RELAY_WS_TICKET_MINT_PATH` | empty | Optional HTTP POST path(s) to associate minted WebSocket tickets with reusable Bearer/Cookie credentials for reconnect re-minting |
+| `--ws-ticket-query-param` | `WS_RELAY_WS_TICKET_QUERY_PARAM` | `wsTicket` | Query parameter carrying the short-lived WebSocket ticket |
+| `--ws-ticket-response-field` | `WS_RELAY_WS_TICKET_RESPONSE_FIELD` | `ticket` | JSON dot-path field containing the minted ticket string |
+| `--ws-ticket-cache-max-entries` | `WS_RELAY_WS_TICKET_CACHE_MAX_ENTRIES` | `1024` | Maximum in-memory ticket-to-credential entries |
+| `--ws-ticket-pending-ttl-secs` | `WS_RELAY_WS_TICKET_PENDING_TTL_SECS` | `300` | TTL in seconds for unclaimed minted tickets |
+| `--ws-ticket-max-response-bytes` | `WS_RELAY_WS_TICKET_MAX_RESPONSE_BYTES` | `65536` | Maximum bytes inspected for mint HTTP request/response bodies |
 
 ### Frame matcher syntax
 
@@ -70,6 +78,9 @@ When `--record-key-field` is set, an unsubscribe frame clears only recorded fram
 - `ws_relay_seamless_handovers_total`
 - `ws_relay_failed_handovers_total`
 - `ws_relay_buffered_drops_total`
+- `ws_relay_hold_app_pongs_total`
+- `ws_relay_ws_ticket_remints_total`
+- `ws_relay_ws_ticket_remint_failures_total`
 - `ws_relay_http_requests_total`
 - `ws_relay_http_errors_total`
 
