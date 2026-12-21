@@ -54,6 +54,7 @@ Every CLI flag also accepts an environment variable:
 
 ### Frame matcher syntax
 
+- `effect-stream:<tag>`: Records only Effect RPC `Request` frames with this exact tag and a non-empty string `id`. Client `Interrupt` and server `Exit` drop the matching `requestId`. Use only for idempotent subscription reads. This mode owns its key and cancellation rules. Do not mix it with generic matchers or keys.
 - `prefix:<text>`: Matches text or binary frames starting with `<text>`.
 - `json:<dot.path>=<value>`: Parses text frames as JSON and compares the scalar value at `<dot.path>`.
 

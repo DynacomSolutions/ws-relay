@@ -193,6 +193,15 @@ impl RuntimeConfig {
             .map(|s| FrameMatcher::parse(s))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let is_stream = |m: &FrameMatcher| matches!(m, FrameMatcher::EffectStream(_));
+        if unrecord_matchers.iter().any(is_stream)
+            || (record_matchers.iter().any(is_stream)
+                && (!record_matchers.iter().all(is_stream)
+                    || !unrecord_matchers.is_empty()
+                    || cfg.record_key_field.is_some()))
+        {
+            return Err("effect-stream matchers manage their own request IDs and cancellations and cannot mix with other matchers or keys".into());
+        }
         Ok(Self {
             upstream,
             record_matchers,
