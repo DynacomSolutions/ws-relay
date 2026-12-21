@@ -6,12 +6,23 @@ use tokio_tungstenite::tungstenite::Message;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameMatcher {
     Prefix(String),
-    JsonField { path: Vec<String>, expected: String },
+    /// Exact method name of an Effect RPC subscription.
+    EffectStream(String),
+    JsonField {
+        path: Vec<String>,
+        expected: String,
+    },
 }
 
 impl FrameMatcher {
     pub fn parse(spec: &str) -> Result<Self, String> {
         let trimmed = spec.trim();
+        if let Some(tag) = trimmed.strip_prefix("effect-stream:") {
+            if tag.is_empty() || tag.trim() != tag {
+                return Err("effect-stream requires an exact RPC tag".to_string());
+            }
+            return Ok(Self::EffectStream(tag.to_string()));
+        }
         if let Some(rest) = trimmed.strip_prefix("prefix:") {
             if rest.is_empty() {
                 return Err("prefix matcher cannot be empty".to_string());
@@ -53,6 +64,14 @@ impl FrameMatcher {
 
     pub fn matches(&self, msg: &Message, parsed_json: Option<&Value>) -> bool {
         match self {
+            Self::EffectStream(tag) => parsed_json.is_some_and(|frame| {
+                frame.get("_tag").and_then(Value::as_str) == Some("Request")
+                    && frame.get("tag").and_then(Value::as_str) == Some(tag.as_str())
+                    && frame
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+            }),
             Self::Prefix(prefix) => match msg {
                 Message::Text(text) => text.starts_with(prefix.as_str()),
                 Message::Binary(bytes) => bytes.starts_with(prefix.as_bytes()),
@@ -110,6 +129,7 @@ pub struct FrameRecorder {
     record_matchers: Vec<FrameMatcher>,
     unrecord_matchers: Vec<FrameMatcher>,
     key_path: Option<Vec<String>>,
+    effect_streams: bool,
     max_recorded: usize,
     max_recorded_bytes: usize,
     total_recorded_bytes: usize,
@@ -124,6 +144,14 @@ impl FrameRecorder {
         max_recorded: usize,
         max_recorded_bytes: usize,
     ) -> Self {
+        let effect_streams = record_matchers
+            .iter()
+            .any(|m| matches!(m, FrameMatcher::EffectStream(_)));
+        let key_field = if effect_streams {
+            Some("id")
+        } else {
+            key_field
+        };
         let key_path = key_field.and_then(|raw| {
             let parts: Vec<String> = raw
                 .split('.')
@@ -136,10 +164,94 @@ impl FrameRecorder {
             record_matchers,
             unrecord_matchers,
             key_path,
+            effect_streams,
             max_recorded: max_recorded.max(1),
             max_recorded_bytes,
             total_recorded_bytes: 0,
             entries: Vec::new(),
+        }
+    }
+
+    // Effect RPC uses Request.id but Interrupt.requestId and Exit.requestId.
+    // Ignore unknown IDs so cancellation of a pending non-stream RPC can still
+    // reach its upstream through the normal buffering path.
+    fn forget_rpc(&mut self, frame: &Value, kind: &str) -> bool {
+        if frame.get("_tag").and_then(Value::as_str) != Some(kind) {
+            return false;
+        }
+        let Some(id) = frame.get("requestId").and_then(Value::as_str) else {
+            return false;
+        };
+        let before = self.entries.len();
+        self.retain_entries(|entry| entry.key.as_deref() != Some(id));
+        before != self.entries.len()
+    }
+
+    /// Called for server frames on the same connection as the recorded requests.
+    pub fn observe_upstream(&mut self, msg: &Message) {
+        if !self.effect_streams || self.entries.is_empty() || msg.len() > self.max_recorded_bytes {
+            return;
+        }
+        if let Message::Text(text) = msg
+            && let Ok(frame) = serde_json::from_str::<Value>(text)
+        {
+            match frame {
+                Value::Array(batch) => {
+                    for part in &batch {
+                        self.observe_rpc(part);
+                    }
+                }
+                _ => self.observe_rpc(&frame),
+            }
+        }
+    }
+
+    fn observe_rpc(&mut self, frame: &Value) {
+        if self.forget_rpc(frame, "Exit") || frame["_tag"] != "Chunk" {
+            return;
+        }
+        let Some(id) = frame["requestId"].as_str() else {
+            return;
+        };
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key.as_deref() == Some(id))
+        else {
+            return;
+        };
+        // Only the thread subscription uses this cursor. Nested sequences
+        // in the projection or event payload belong to other timelines.
+        let Some(values) = frame["values"].as_array() else {
+            return;
+        };
+        let Some(sequence) = values
+            .iter()
+            .filter_map(|update| match update["kind"].as_str()? {
+                "snapshot" => update["snapshotSequence"].as_u64(),
+                "event" => update["sequence"].as_u64(),
+                _ => None,
+            })
+            .max()
+        else {
+            return;
+        };
+        if let Message::Text(request) = &entry.message
+            && let Ok(mut rpc) = serde_json::from_str::<Value>(request)
+            && rpc["tag"] == "orchestration.subscribeThread"
+            && rpc["payload"]["threadId"].is_string()
+            && rpc["payload"]["afterSequence"]
+                .as_u64()
+                .is_none_or(|n| n < sequence)
+        {
+            rpc["payload"]["afterSequence"] = Value::from(sequence);
+            let updated = rpc.to_string();
+            let total = self.total_recorded_bytes - entry.size + updated.len();
+            if total <= self.max_recorded_bytes {
+                self.total_recorded_bytes = total;
+                entry.size = updated.len();
+                entry.message = Message::Text(updated.into());
+            }
         }
     }
 
@@ -176,6 +288,13 @@ impl FrameRecorder {
             None
         };
 
+        if self.effect_streams
+            && parsed_json
+                .as_ref()
+                .is_some_and(|frame| self.forget_rpc(frame, "Interrupt"))
+        {
+            return ObserveOutcome::Unrecorded;
+        }
         if self
             .unrecord_matchers
             .iter()

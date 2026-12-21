@@ -538,6 +538,7 @@ async fn run_relay_session(
                         }
                         Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                            recorder.observe_upstream(&msg);
                             if downstream.send(msg).await.is_err() {
                                 let _ = upstream.close(None).await;
                                 return;
