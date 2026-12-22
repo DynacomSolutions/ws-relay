@@ -59,10 +59,11 @@ Every CLI flag also accepts an environment variable:
 | `--ws-ticket-cache-max-entries` | `WS_RELAY_WS_TICKET_CACHE_MAX_ENTRIES` | `1024` | Maximum in-memory ticket-to-credential entries |
 | `--ws-ticket-pending-ttl-secs` | `WS_RELAY_WS_TICKET_PENDING_TTL_SECS` | `300` | TTL in seconds for unclaimed minted tickets |
 | `--ws-ticket-max-response-bytes` | `WS_RELAY_WS_TICKET_MAX_RESPONSE_BYTES` | `65536` | Maximum bytes inspected for mint HTTP request/response bodies |
-| `--hold-cache-path` | `WS_RELAY_HOLD_CACHE_PATH` | empty | Optional GET/HEAD path(s) whose latest `200 OK` response (without `Set-Cookie`) is served during upstream handover gaps |
+| `--hold-cache-path` | `WS_RELAY_HOLD_CACHE_PATH` | empty | Optional GET/HEAD/OPTIONS path(s) whose latest `200 OK` (or `200`/`204` for CORS `OPTIONS` preflights) response (without `Set-Cookie`) is served during upstream handover gaps |
 | `--hold-cache-fallback-ms` | `WS_RELAY_HOLD_CACHE_FALLBACK_MS` | `400` | Upstream retry budget in milliseconds before falling back to the cached hold-window response |
 | `--hold-cache-max-age-secs` | `WS_RELAY_HOLD_CACHE_MAX_AGE_SECS` | `300` | Maximum age in seconds of a cached hold-window response |
 | `--hold-cache-max-response-bytes` | `WS_RELAY_HOLD_CACHE_MAX_RESPONSE_BYTES` | `65536` | Maximum response body bytes cached for `--hold-cache-path` |
+| `--hold-cache-max-options-entries` | `WS_RELAY_HOLD_CACHE_MAX_OPTIONS_ENTRIES` | `256` | Maximum cached `OPTIONS` CORS preflight variants retained in memory |
 
 ### Frame matcher syntax
 
@@ -88,6 +89,7 @@ When `--record-key-field` is set, an unsubscribe frame clears only recorded fram
 - `ws_relay_http_requests_total`
 - `ws_relay_http_errors_total`
 - `ws_relay_hold_cache_hits_total`
+- `ws_relay_hold_cache_options_hits_total`
 
 ## Kubernetes deployment
 

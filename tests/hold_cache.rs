@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use clap::Parser;
 use http::header::{
-    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue, SET_COOKIE, VARY,
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
+    ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderName,
+    HeaderValue, ORIGIN, SET_COOKIE, VARY,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -87,6 +90,15 @@ async fn send_http(
     method: Method,
     path: &str,
 ) -> (StatusCode, http::HeaderMap, Bytes) {
+    send_http_with_headers(addr, method, path, &[]).await
+}
+
+async fn send_http_with_headers(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    extra_headers: &[(HeaderName, &str)],
+) -> (StatusCode, http::HeaderMap, Bytes) {
     let stream = TcpStream::connect(addr).await.expect("connect relay");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -94,12 +106,14 @@ async fn send_http(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", addr.to_string())
-        .body(Full::new(Bytes::new()))
-        .unwrap();
+        .header("host", addr.to_string());
+    for (name, val) in extra_headers {
+        builder = builder.header(name, *val);
+    }
+    let req = builder.body(Full::new(Bytes::new())).unwrap();
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -465,4 +479,374 @@ async fn hold_cache_serves_stale_within_budget_when_upstream_body_stalls() {
     let _ = stalled_task.await;
     let _ = relay_stop.send(true);
     let _ = relay_task.await;
+}
+
+async fn spawn_cors_backend(
+    addr: SocketAddr,
+    options_status: StatusCode,
+    extra_headers: Vec<(HeaderName, &'static str)>,
+) -> (watch::Sender<bool>, JoinHandle<()>) {
+    let listener = TcpListener::bind(addr).await.expect("bind cors backend");
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((stream, _)) = accept_res else {
+                        break;
+                    };
+                    let extra_headers = extra_headers.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let extra_headers = extra_headers.clone();
+                            async move {
+                                let origin = req
+                                    .headers()
+                                    .get(ORIGIN)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("*")
+                                    .to_string();
+                                let req_method = req
+                                    .headers()
+                                    .get(ACCESS_CONTROL_REQUEST_METHOD)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("GET")
+                                    .to_string();
+                                let mut builder = Response::builder()
+                                    .status(options_status)
+                                    .header(ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+                                    .header(
+                                        ACCESS_CONTROL_ALLOW_METHODS,
+                                        format!("{req_method}, HEAD, OPTIONS"),
+                                    )
+                                    .header(
+                                        ACCESS_CONTROL_ALLOW_HEADERS,
+                                        "authorization, content-type",
+                                    )
+                                    .header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+                                    .header(ACCESS_CONTROL_MAX_AGE, "600")
+                                    .header(
+                                        VARY,
+                                        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+                                    );
+                                for (name, val) in extra_headers {
+                                    builder = builder.header(name, val);
+                                }
+                                let body = if options_status == StatusCode::NO_CONTENT {
+                                    Bytes::new()
+                                } else {
+                                    Bytes::from_static(b"ok")
+                                };
+                                Ok::<_, Infallible>(builder.body(Full::new(body)).unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+    (stop_tx, handle)
+}
+
+#[tokio::test]
+async fn hold_cache_serves_options_preflight_during_outage_and_isolates_origins() {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = reserve.local_addr().unwrap();
+    drop(reserve);
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-max-ms",
+        "50",
+        "--reconnect-timeout-ms",
+        "300",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--hold-cache-fallback-ms",
+        "100",
+        "--hold-cache-max-age-secs",
+        "60",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Phase 1: Pod 1 is live and answers OPTIONS preflights with 204 No Content and per-Origin CORS headers.
+    let (pod1_stop, pod1_task) =
+        spawn_cors_backend(back_addr, StatusCode::NO_CONTENT, vec![]).await;
+
+    let origin_a_headers = [
+        (ORIGIN, "app://t3-desktop"),
+        (ACCESS_CONTROL_REQUEST_METHOD, "GET"),
+        (
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            "Authorization, Content-Type",
+        ),
+    ];
+    let origin_b_headers = [
+        (ORIGIN, "https://t3.hq0.dynacom.dev"),
+        (ACCESS_CONTROL_REQUEST_METHOD, "GET"),
+        (ACCESS_CONTROL_REQUEST_HEADERS, "Authorization"),
+    ];
+
+    let (status_a, headers_a, body_a) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_a_headers,
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::NO_CONTENT);
+    assert!(body_a.is_empty());
+    assert!(headers_a.get("x-ws-relay-cache").is_none());
+    assert_eq!(
+        headers_a.get(ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("app://t3-desktop"))
+    );
+
+    let (status_b, headers_b, _) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_b_headers,
+    )
+    .await;
+    assert_eq!(status_b, StatusCode::NO_CONTENT);
+    assert_eq!(
+        headers_b.get(ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://t3.hq0.dynacom.dev"))
+    );
+
+    // Phase 2: Pod 1 stops (upstream outage / handover gap).
+    let _ = pod1_stop.send(true);
+    let _ = pod1_task.await;
+
+    // Origin A (with reordered, differently cased Access-Control-Request-Headers) hits hold-cache in <1s.
+    let origin_a_normalized = [
+        (ORIGIN, "app://t3-desktop"),
+        (ACCESS_CONTROL_REQUEST_METHOD, "get"),
+        (
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            "content-type, authorization",
+        ),
+    ];
+    let start = Instant::now();
+    let (status, headers, body) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_a_normalized,
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(body.is_empty());
+    assert_eq!(
+        headers.get("x-ws-relay-cache"),
+        Some(&HeaderValue::from_static("hold-stale"))
+    );
+    assert_eq!(
+        headers.get(ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("app://t3-desktop"))
+    );
+    assert_eq!(
+        headers.get(ACCESS_CONTROL_ALLOW_METHODS),
+        Some(&HeaderValue::from_static("GET, HEAD, OPTIONS"))
+    );
+    assert_eq!(
+        headers.get(ACCESS_CONTROL_ALLOW_HEADERS),
+        Some(&HeaderValue::from_static("authorization, content-type"))
+    );
+    assert_eq!(
+        headers.get(ACCESS_CONTROL_ALLOW_CREDENTIALS),
+        Some(&HeaderValue::from_static("true"))
+    );
+    assert_eq!(
+        headers.get(VARY),
+        Some(&HeaderValue::from_static(
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        ))
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected OPTIONS preflight hold-cache fallback < 1s, took {elapsed:?}"
+    );
+
+    // Origin B gets its own cached Access-Control-Allow-Origin (no cross-contamination from Origin A).
+    let (status_b_cached, headers_b_cached, _) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_b_headers,
+    )
+    .await;
+    assert_eq!(status_b_cached, StatusCode::NO_CONTENT);
+    assert_eq!(
+        headers_b_cached.get("x-ws-relay-cache"),
+        Some(&HeaderValue::from_static("hold-stale"))
+    );
+    assert_eq!(
+        headers_b_cached.get(ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://t3.hq0.dynacom.dev"))
+    );
+
+    // An uncached third Origin must NOT receive Origin A or Origin B's cached response.
+    let origin_c_headers = [
+        (ORIGIN, "https://unseen.example.com"),
+        (ACCESS_CONTROL_REQUEST_METHOD, "GET"),
+        (
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            "Authorization, Content-Type",
+        ),
+    ];
+    let (status_c, headers_c, _) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_c_headers,
+    )
+    .await;
+    assert_eq!(status_c, StatusCode::BAD_GATEWAY);
+    assert!(headers_c.get("x-ws-relay-cache").is_none());
+    assert!(headers_c.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    // Metrics report 2 total hold-cache hits and 2 OPTIONS hold-cache hits.
+    let (m_status, _, m_body) = send_http(front_addr, Method::GET, "/metrics").await;
+    assert_eq!(m_status, StatusCode::OK);
+    let metrics_text = String::from_utf8(m_body.to_vec()).unwrap();
+    assert!(
+        metrics_text.contains("ws_relay_hold_cache_hits_total 2"),
+        "expected hold cache hits == 2, got:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("ws_relay_hold_cache_options_hits_total 2"),
+        "expected OPTIONS hold cache hits == 2, got:\n{metrics_text}"
+    );
+
+    // Phase 3: Pod 2 starts returning 200 OK for OPTIONS; live response refreshes cache.
+    let (pod2_stop, pod2_task) = spawn_cors_backend(back_addr, StatusCode::OK, vec![]).await;
+    let (status_live, headers_live, body_live) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_a_headers,
+    )
+    .await;
+    assert_eq!(status_live, StatusCode::OK);
+    assert_eq!(body_live.as_ref(), b"ok");
+    assert!(headers_live.get("x-ws-relay-cache").is_none());
+
+    let _ = pod2_stop.send(true);
+    let _ = pod2_task.await;
+
+    // Subsequent outage serves the refreshed 200 OK OPTIONS response from hold-cache.
+    let (status_200_cached, headers_200_cached, body_200_cached) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &origin_a_headers,
+    )
+    .await;
+    assert_eq!(status_200_cached, StatusCode::OK);
+    assert_eq!(body_200_cached.as_ref(), b"ok");
+    assert_eq!(
+        headers_200_cached.get("x-ws-relay-cache"),
+        Some(&HeaderValue::from_static("hold-stale"))
+    );
+
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn hold_cache_never_caches_options_with_private_hazards() {
+    for (header_name, header_value) in [
+        (SET_COOKIE, "sid=secret; HttpOnly"),
+        (CACHE_CONTROL, "private"),
+        (CACHE_CONTROL, "no-store"),
+    ] {
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back_addr = reserve.local_addr().unwrap();
+        drop(reserve);
+
+        let args = [
+            "ws-relay",
+            "--listen",
+            &front_addr.to_string(),
+            "--upstream",
+            &format!("http://{back_addr}"),
+            "--reconnect-initial-ms",
+            "20",
+            "--reconnect-max-ms",
+            "50",
+            "--reconnect-timeout-ms",
+            "150",
+            "--hold-cache-path",
+            "/.well-known/t3/environment",
+            "--hold-cache-fallback-ms",
+            "100",
+        ];
+        let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+        let (relay_stop, relay_rx) = watch::channel(false);
+        let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+        let (pod1_stop, pod1_task) = spawn_cors_backend(
+            back_addr,
+            StatusCode::NO_CONTENT,
+            vec![(header_name.clone(), header_value)],
+        )
+        .await;
+
+        let req_headers = [
+            (ORIGIN, "app://t3-desktop"),
+            (ACCESS_CONTROL_REQUEST_METHOD, "GET"),
+        ];
+        let (status, _, _) = send_http_with_headers(
+            front_addr,
+            Method::OPTIONS,
+            "/.well-known/t3/environment",
+            &req_headers,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let _ = pod1_stop.send(true);
+        let _ = pod1_task.await;
+
+        let (status_down, headers_down, _) = send_http_with_headers(
+            front_addr,
+            Method::OPTIONS,
+            "/.well-known/t3/environment",
+            &req_headers,
+        )
+        .await;
+        assert_eq!(
+            status_down,
+            StatusCode::BAD_GATEWAY,
+            "OPTIONS response with {header_name}: {header_value} must not be cached"
+        );
+        assert!(headers_down.get("x-ws-relay-cache").is_none());
+
+        let _ = relay_stop.send(true);
+        let _ = relay_task.await;
+    }
 }

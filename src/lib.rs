@@ -47,10 +47,11 @@ pub async fn serve_with_ticket_store(
 ) -> std::io::Result<()> {
     let config = Arc::new(config);
     let metrics = Arc::new(Metrics::default());
-    let hold_cache = config
-        .hold_cache
-        .as_ref()
-        .map(|_| Arc::new(HoldCacheStore::new()));
+    let hold_cache = config.hold_cache.as_ref().map(|hc| {
+        Arc::new(HoldCacheStore::with_max_options_entries(
+            hc.max_options_entries,
+        ))
+    });
     let mut connections = JoinSet::new();
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
 

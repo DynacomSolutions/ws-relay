@@ -165,9 +165,9 @@ pub struct Config {
     )]
     pub ws_ticket_max_response_bytes: usize,
 
-    /// Optional HTTP GET/HEAD path(s) whose latest 200 OK response may be served from memory
-    /// during an upstream handover gap after `--hold-cache-fallback-ms` (for example
-    /// `/.well-known/t3/environment`). Disabled when empty.
+    /// Optional HTTP GET/HEAD/OPTIONS path(s) whose latest 200 OK (or 200/204 for OPTIONS
+    /// preflights) response may be served from memory during an upstream handover gap after
+    /// `--hold-cache-fallback-ms` (for example `/.well-known/t3/environment`). Disabled when empty.
     #[arg(
         long = "hold-cache-path",
         env = "WS_RELAY_HOLD_CACHE_PATH",
@@ -192,6 +192,15 @@ pub struct Config {
         default_value_t = 65_536
     )]
     pub hold_cache_max_response_bytes: usize,
+
+    /// Maximum number of cached `OPTIONS` CORS preflight variants retained in memory for
+    /// `--hold-cache-path`.
+    #[arg(
+        long,
+        env = "WS_RELAY_HOLD_CACHE_MAX_OPTIONS_ENTRIES",
+        default_value_t = 256
+    )]
+    pub hold_cache_max_options_entries: usize,
 }
 
 /// Parsed upstream connection details.
@@ -264,14 +273,15 @@ impl WsTicketMintConfig {
     }
 }
 
-/// Validated configuration for opt-in hold-window stale response fallback on configured GET/HEAD
-/// paths during upstream handover gaps.
+/// Validated configuration for opt-in hold-window stale response fallback on configured
+/// GET/HEAD/OPTIONS paths during upstream handover gaps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldCacheConfig {
     pub paths: Vec<String>,
     pub fallback_after: Duration,
     pub max_age: Duration,
     pub max_response_bytes: usize,
+    pub max_options_entries: usize,
 }
 
 impl HoldCacheConfig {
@@ -444,6 +454,7 @@ impl RuntimeConfig {
                 fallback_after: Duration::from_millis(cfg.hold_cache_fallback_ms.max(1)),
                 max_age: Duration::from_secs(cfg.hold_cache_max_age_secs.max(1)),
                 max_response_bytes: cfg.hold_cache_max_response_bytes.max(1),
+                max_options_entries: cfg.hold_cache_max_options_entries.max(1),
             })
         };
 
@@ -612,6 +623,8 @@ mod tests {
             "90",
             "--hold-cache-max-response-bytes",
             "4096",
+            "--hold-cache-max-options-entries",
+            "128",
         ])))
         .unwrap();
         let hc = cfg.hold_cache.expect("hold_cache enabled");
@@ -622,6 +635,7 @@ mod tests {
         assert_eq!(hc.fallback_after, Duration::from_millis(250));
         assert_eq!(hc.max_age, Duration::from_secs(90));
         assert_eq!(hc.max_response_bytes, 4096);
+        assert_eq!(hc.max_options_entries, 128);
 
         // Invalid paths (missing leading '/', '?', '#', or whitespace) fail validation.
         for bad_path in [

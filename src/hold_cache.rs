@@ -3,7 +3,135 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode};
+use http::header::{
+    ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, HeaderName, HeaderValue, ORIGIN,
+};
+use http::{HeaderMap, Method, StatusCode};
+
+/// Default maximum number of cached `OPTIONS` CORS preflight variants retained in memory.
+pub const DEFAULT_MAX_OPTIONS_ENTRIES: usize = 256;
+
+/// Cache key distinguishing regular GET/HEAD hold-cache entries from CORS `OPTIONS` preflight
+/// variants so differing `Origin` / requested method / requested headers never cross-contaminate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HoldCacheKey {
+    /// Shared read-only GET/HEAD response keyed by clean path.
+    GetHead { path: String },
+    /// CORS preflight `OPTIONS` response keyed by path and normalized CORS request headers.
+    Options {
+        path: String,
+        origin: Option<String>,
+        request_method: Option<String>,
+        request_headers: Option<String>,
+    },
+}
+
+impl HoldCacheKey {
+    /// Builds a cache key for a hold-cache-eligible request.
+    ///
+    /// Returns `None` if an `OPTIONS` request carries malformed (non-UTF-8) CORS preflight
+    /// headers or duplicate `Origin` headers so ambiguous requests are never cached or served
+    /// from cache.
+    pub fn for_request(method: &Method, path: &str, headers: &HeaderMap) -> Option<Self> {
+        if *method == Method::OPTIONS {
+            Some(Self::Options {
+                path: path.to_string(),
+                origin: normalize_origin(headers)?,
+                request_method: normalize_request_method(headers)?,
+                request_headers: normalize_request_headers(headers)?,
+            })
+        } else {
+            Some(Self::GetHead {
+                path: path.to_string(),
+            })
+        }
+    }
+
+    pub fn is_options(&self) -> bool {
+        matches!(self, Self::Options { .. })
+    }
+}
+
+fn normalize_origin(headers: &HeaderMap) -> Option<Option<String>> {
+    let mut iter = headers.get_all(ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        return Some(None);
+    };
+    if iter.next().is_some() {
+        // Multiple Origin headers are ambiguous; do not cache or serve cached preflight.
+        return None;
+    }
+    let val = first.to_str().ok()?.trim();
+    if val.is_empty() {
+        return Some(None);
+    }
+    // Preserve exact Origin case because Fetch compares Access-Control-Allow-Origin
+    // byte-for-byte against the request Origin.
+    Some(Some(val.to_string()))
+}
+
+fn normalize_request_method(headers: &HeaderMap) -> Option<Option<String>> {
+    let mut iter = headers.get_all(ACCESS_CONTROL_REQUEST_METHOD).iter();
+    let Some(first) = iter.next() else {
+        return Some(None);
+    };
+    if iter.next().is_some() {
+        return None;
+    }
+    let val = first.to_str().ok()?.trim();
+    if val.is_empty() {
+        return Some(None);
+    }
+    Some(Some(val.to_ascii_uppercase()))
+}
+
+fn normalize_request_headers(headers: &HeaderMap) -> Option<Option<String>> {
+    let mut tokens: Vec<String> = Vec::new();
+    for val in headers.get_all(ACCESS_CONTROL_REQUEST_HEADERS) {
+        let raw = val.to_str().ok()?;
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return Some(None);
+    }
+    tokens.sort();
+    tokens.dedup();
+    Some(Some(tokens.join(",")))
+}
+
+/// Filters headers retained for a cached `OPTIONS` CORS preflight response, preserving
+/// `Access-Control-Allow-*`, `Access-Control-Max-Age`, `Access-Control-Expose-Headers`, `Vary`,
+/// `Allow`, `Cache-Control`, `Content-Type`, and `Content-Length` while avoiding unrelated
+/// response headers.
+pub fn filter_options_cache_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (name, value) in headers {
+        if should_preserve_options_header(name) {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+fn should_preserve_options_header(name: &HeaderName) -> bool {
+    let lower = name.as_str();
+    lower.starts_with("access-control-allow-")
+        || matches!(
+            lower,
+            "access-control-max-age"
+                | "access-control-expose-headers"
+                | "vary"
+                | "allow"
+                | "cache-control"
+                | "content-type"
+                | "content-length"
+        )
+}
 
 /// Cached successful HTTP response served only during an upstream handover gap.
 #[derive(Debug, Clone)]
@@ -14,10 +142,29 @@ pub struct CachedResponse {
     pub cached_at: Instant,
 }
 
+#[derive(Debug)]
+struct StoreEntry {
+    response: CachedResponse,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct StoreState {
+    entries: HashMap<HoldCacheKey, StoreEntry>,
+    max_options_entries: usize,
+    next_seq: u64,
+}
+
 /// Bounded in-memory cache for opt-in hold-window fallback responses on configured paths.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HoldCacheStore {
-    entries: RwLock<HashMap<String, CachedResponse>>,
+    state: RwLock<StoreState>,
+}
+
+impl Default for HoldCacheStore {
+    fn default() -> Self {
+        Self::with_max_options_entries(DEFAULT_MAX_OPTIONS_ENTRIES)
+    }
 }
 
 impl HoldCacheStore {
@@ -25,27 +172,69 @@ impl HoldCacheStore {
         Self::default()
     }
 
-    pub fn get_fresh(&self, path: &str, max_age: Duration) -> Option<CachedResponse> {
-        let guard = self.entries.read().ok()?;
-        let entry = guard.get(path)?;
-        if entry.cached_at.elapsed() <= max_age {
-            Some(entry.clone())
+    pub fn with_max_options_entries(max_options_entries: usize) -> Self {
+        Self {
+            state: RwLock::new(StoreState {
+                entries: HashMap::new(),
+                max_options_entries: max_options_entries.max(1),
+                next_seq: 0,
+            }),
+        }
+    }
+
+    pub fn get_fresh(&self, key: &HoldCacheKey, max_age: Duration) -> Option<CachedResponse> {
+        let guard = self.state.read().ok()?;
+        let entry = guard.entries.get(key)?;
+        if entry.response.cached_at.elapsed() <= max_age {
+            Some(entry.response.clone())
         } else {
             None
         }
     }
 
-    pub fn insert(&self, path: String, status: StatusCode, headers: HeaderMap, body: Bytes) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.insert(
-                path,
-                CachedResponse {
-                    status,
-                    headers,
-                    body,
-                    cached_at: Instant::now(),
+    pub fn insert(&self, key: HoldCacheKey, status: StatusCode, headers: HeaderMap, body: Bytes) {
+        if let Ok(mut guard) = self.state.write() {
+            if key.is_options() && !guard.entries.contains_key(&key) {
+                let options_count = guard.entries.keys().filter(|k| k.is_options()).count();
+                if options_count >= guard.max_options_entries {
+                    // Evict the oldest OPTIONS entry so untrusted/varying Origin or request
+                    // headers cannot cause unbounded memory growth.
+                    let oldest_key = guard
+                        .entries
+                        .iter()
+                        .filter(|(k, _)| k.is_options())
+                        .min_by_key(|(_, v)| v.seq)
+                        .map(|(k, _)| k.clone());
+                    if let Some(evict) = oldest_key {
+                        guard.entries.remove(&evict);
+                    }
+                }
+            }
+            let seq = guard.next_seq;
+            guard.next_seq = guard.next_seq.wrapping_add(1);
+            guard.entries.insert(
+                key,
+                StoreEntry {
+                    response: CachedResponse {
+                        status,
+                        headers,
+                        body,
+                        cached_at: Instant::now(),
+                    },
+                    seq,
                 },
             );
+        }
+    }
+
+    /// Ensures `Content-Length` matches `body.len()` on stored responses, or omits it on `204 No
+    /// Content` per RFC 9110.
+    pub fn normalize_content_length(headers: &mut HeaderMap, status: StatusCode, body_len: usize) {
+        headers.remove(http::header::TRANSFER_ENCODING);
+        if status == StatusCode::NO_CONTENT {
+            headers.remove(http::header::CONTENT_LENGTH);
+        } else {
+            headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body_len));
         }
     }
 }
@@ -53,7 +242,10 @@ impl HoldCacheStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::header::{CONTENT_TYPE, HeaderValue};
+    use http::header::{
+        ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
+        ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, VARY,
+    };
 
     #[test]
     fn stores_and_returns_fresh_entries() {
@@ -61,41 +253,246 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+        let key = HoldCacheKey::for_request(
+            &Method::GET,
+            "/.well-known/t3/environment",
+            &HeaderMap::new(),
+        )
+        .unwrap();
         store.insert(
-            "/.well-known/t3/environment".to_string(),
+            key.clone(),
             StatusCode::OK,
             headers,
             Bytes::from_static(br#"{"ok":true}"#),
         );
 
         let entry = store
-            .get_fresh("/.well-known/t3/environment", Duration::from_secs(60))
+            .get_fresh(&key, Duration::from_secs(60))
             .expect("fresh entry");
         assert_eq!(entry.status, StatusCode::OK);
         assert_eq!(entry.body, Bytes::from_static(br#"{"ok":true}"#));
-        assert!(store.get_fresh("/other", Duration::from_secs(60)).is_none());
+
+        let head_key = HoldCacheKey::for_request(
+            &Method::HEAD,
+            "/.well-known/t3/environment",
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        assert_eq!(key, head_key);
+
+        let other = HoldCacheKey::for_request(&Method::GET, "/other", &HeaderMap::new()).unwrap();
+        assert!(store.get_fresh(&other, Duration::from_secs(60)).is_none());
     }
 
     #[test]
     fn expires_stale_entries() {
         let store = HoldCacheStore::new();
+        let key = HoldCacheKey::for_request(
+            &Method::GET,
+            "/.well-known/t3/environment",
+            &HeaderMap::new(),
+        )
+        .unwrap();
         store.insert(
-            "/.well-known/t3/environment".to_string(),
+            key.clone(),
             StatusCode::OK,
             HeaderMap::new(),
             Bytes::from_static(b"ok"),
         );
 
-        if let Ok(mut guard) = store.entries.write()
-            && let Some(entry) = guard.get_mut("/.well-known/t3/environment")
+        if let Ok(mut guard) = store.state.write()
+            && let Some(entry) = guard.entries.get_mut(&key)
         {
-            entry.cached_at = Instant::now() - Duration::from_secs(10);
+            entry.response.cached_at = Instant::now() - Duration::from_secs(10);
         }
 
+        assert!(store.get_fresh(&key, Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn options_keys_normalize_and_isolate_origins_methods_and_headers() {
+        let mut h1 = HeaderMap::new();
+        h1.insert(ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        h1.insert(
+            ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("get"),
+        );
+        h1.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static("X-Foo, Authorization, x-foo"),
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            ORIGIN,
+            HeaderValue::from_static("  https://app.example.com  "),
+        );
+        h2.insert(
+            ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("GET"),
+        );
+        h2.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static("authorization, x-foo"),
+        );
+
+        let k1 = HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &h1)
+            .unwrap();
+        let k2 = HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &h2)
+            .unwrap();
+        assert_eq!(k1, k2);
+
+        let mut other_origin = h2.clone();
+        other_origin.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://other.example.com"),
+        );
+        let k_other = HoldCacheKey::for_request(
+            &Method::OPTIONS,
+            "/.well-known/t3/environment",
+            &other_origin,
+        )
+        .unwrap();
+        assert_ne!(k1, k_other);
+
+        // Origin case is preserved so byte-for-byte Access-Control-Allow-Origin checks cannot
+        // cross-contaminate across differently cased origins.
+        let mut upper_origin = h2.clone();
+        upper_origin.insert(ORIGIN, HeaderValue::from_static("https://App.Example.com"));
+        let k_upper = HoldCacheKey::for_request(
+            &Method::OPTIONS,
+            "/.well-known/t3/environment",
+            &upper_origin,
+        )
+        .unwrap();
+        assert_ne!(k1, k_upper);
+
+        let mut other_method = h2.clone();
+        other_method.insert(
+            ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("POST"),
+        );
+        let k_post = HoldCacheKey::for_request(
+            &Method::OPTIONS,
+            "/.well-known/t3/environment",
+            &other_method,
+        )
+        .unwrap();
+        assert_ne!(k1, k_post);
+
+        // Duplicate Origin headers refuse caching.
+        let mut dup_origin = h2.clone();
+        dup_origin.append(ORIGIN, HeaderValue::from_static("https://second.example"));
         assert!(
-            store
-                .get_fresh("/.well-known/t3/environment", Duration::from_secs(5))
+            HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &dup_origin)
                 .is_none()
         );
+
+        let get_key =
+            HoldCacheKey::for_request(&Method::GET, "/.well-known/t3/environment", &h1).unwrap();
+        assert_ne!(k1, get_key);
+    }
+
+    #[test]
+    fn options_cache_enforces_entry_bound_without_evicting_get_head() {
+        let store = HoldCacheStore::with_max_options_entries(2);
+        let get_key = HoldCacheKey::for_request(
+            &Method::GET,
+            "/.well-known/t3/environment",
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        store.insert(
+            get_key.clone(),
+            StatusCode::OK,
+            HeaderMap::new(),
+            Bytes::from_static(b"get-body"),
+        );
+
+        let make_opt_key = |origin: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+            HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &h).unwrap()
+        };
+
+        let k1 = make_opt_key("https://origin-1.example");
+        let k2 = make_opt_key("https://origin-2.example");
+        let k3 = make_opt_key("https://origin-3.example");
+
+        store.insert(
+            k1.clone(),
+            StatusCode::NO_CONTENT,
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        store.insert(
+            k2.clone(),
+            StatusCode::NO_CONTENT,
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        store.insert(
+            k3.clone(),
+            StatusCode::NO_CONTENT,
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+
+        assert!(store.get_fresh(&k1, Duration::from_secs(60)).is_none());
+        assert!(store.get_fresh(&k2, Duration::from_secs(60)).is_some());
+        assert!(store.get_fresh(&k3, Duration::from_secs(60)).is_some());
+        assert!(store.get_fresh(&get_key, Duration::from_secs(60)).is_some());
+    }
+
+    #[test]
+    fn filter_options_cache_headers_preserves_cors_and_vary() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("app://t3"),
+        );
+        h.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, HEAD, OPTIONS"),
+        );
+        h.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type"),
+        );
+        h.insert(
+            ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        h.insert(
+            VARY,
+            HeaderValue::from_static("Origin, Access-Control-Request-Method"),
+        );
+        h.insert(
+            HeaderName::from_static("x-unrelated-debug"),
+            HeaderValue::from_static("drop-me"),
+        );
+
+        let filtered = filter_options_cache_headers(&h);
+        assert_eq!(
+            filtered.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "app://t3"
+        );
+        assert_eq!(
+            filtered.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(),
+            "GET, HEAD, OPTIONS"
+        );
+        assert_eq!(
+            filtered.get(ACCESS_CONTROL_ALLOW_HEADERS).unwrap(),
+            "authorization, content-type"
+        );
+        assert_eq!(
+            filtered.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            filtered.get(VARY).unwrap(),
+            "Origin, Access-Control-Request-Method"
+        );
+        assert!(filtered.get("x-unrelated-debug").is_none());
     }
 }
