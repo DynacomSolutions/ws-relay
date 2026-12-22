@@ -164,6 +164,34 @@ pub struct Config {
         default_value_t = 65_536
     )]
     pub ws_ticket_max_response_bytes: usize,
+
+    /// Optional HTTP GET/HEAD path(s) whose latest 200 OK response may be served from memory
+    /// during an upstream handover gap after `--hold-cache-fallback-ms` (for example
+    /// `/.well-known/t3/environment`). Disabled when empty.
+    #[arg(
+        long = "hold-cache-path",
+        env = "WS_RELAY_HOLD_CACHE_PATH",
+        value_delimiter = ','
+    )]
+    pub hold_cache_path: Vec<String>,
+
+    /// Milliseconds to wait for upstream before serving a fresh cached response for
+    /// `--hold-cache-path` during a handover gap.
+    #[arg(long, env = "WS_RELAY_HOLD_CACHE_FALLBACK_MS", default_value_t = 400)]
+    pub hold_cache_fallback_ms: u64,
+
+    /// Maximum age in seconds of a cached `--hold-cache-path` response eligible for handover
+    /// fallback.
+    #[arg(long, env = "WS_RELAY_HOLD_CACHE_MAX_AGE_SECS", default_value_t = 300)]
+    pub hold_cache_max_age_secs: u64,
+
+    /// Maximum response body size in bytes cached for `--hold-cache-path`.
+    #[arg(
+        long,
+        env = "WS_RELAY_HOLD_CACHE_MAX_RESPONSE_BYTES",
+        default_value_t = 65_536
+    )]
+    pub hold_cache_max_response_bytes: usize,
 }
 
 /// Parsed upstream connection details.
@@ -236,6 +264,22 @@ impl WsTicketMintConfig {
     }
 }
 
+/// Validated configuration for opt-in hold-window stale response fallback on configured GET/HEAD
+/// paths during upstream handover gaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldCacheConfig {
+    pub paths: Vec<String>,
+    pub fallback_after: Duration,
+    pub max_age: Duration,
+    pub max_response_bytes: usize,
+}
+
+impl HoldCacheConfig {
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| p == path)
+    }
+}
+
 /// Validated runtime configuration shared across connections.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -259,6 +303,7 @@ pub struct RuntimeConfig {
     pub upstream_ready_path: Option<String>,
     pub app_ping_pong: Option<AppPingPongConfig>,
     pub ws_ticket_mint: Option<WsTicketMintConfig>,
+    pub hold_cache: Option<HoldCacheConfig>,
 }
 
 impl RuntimeConfig {
@@ -374,6 +419,34 @@ impl RuntimeConfig {
             })
         };
 
+        let hold_cache_paths: Vec<String> = cfg
+            .hold_cache_path
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let hold_cache = if hold_cache_paths.is_empty() {
+            None
+        } else {
+            for path in &hold_cache_paths {
+                if !path.starts_with('/')
+                    || path.contains('?')
+                    || path.contains('#')
+                    || path.chars().any(char::is_whitespace)
+                {
+                    return Err(format!(
+                        "--hold-cache-path must be a clean HTTP path starting with '/': '{path}'"
+                    ));
+                }
+            }
+            Some(HoldCacheConfig {
+                paths: hold_cache_paths,
+                fallback_after: Duration::from_millis(cfg.hold_cache_fallback_ms.max(1)),
+                max_age: Duration::from_secs(cfg.hold_cache_max_age_secs.max(1)),
+                max_response_bytes: cfg.hold_cache_max_response_bytes.max(1),
+            })
+        };
+
         Ok(Self {
             upstream,
             record_matchers,
@@ -397,6 +470,7 @@ impl RuntimeConfig {
             upstream_ready_path: cfg.upstream_ready_path.clone(),
             app_ping_pong,
             ws_ticket_mint,
+            hold_cache,
         })
     }
 }
@@ -512,5 +586,58 @@ mod tests {
             ])))
             .is_err()
         );
+    }
+
+    #[test]
+    fn hold_cache_config_validates_paths() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        // Empty default and whitespace-only values leave hold_cache disabled.
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
+        assert!(cfg.hold_cache.is_none());
+
+        let cfg_blank = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--hold-cache-path", "   "]),
+        ))
+        .unwrap();
+        assert!(cfg_blank.hold_cache.is_none());
+
+        // Valid paths populate HoldCacheConfig.
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--hold-cache-path",
+            "/.well-known/t3/environment, /api/health",
+            "--hold-cache-fallback-ms",
+            "250",
+            "--hold-cache-max-age-secs",
+            "90",
+            "--hold-cache-max-response-bytes",
+            "4096",
+        ])))
+        .unwrap();
+        let hc = cfg.hold_cache.expect("hold_cache enabled");
+        assert_eq!(hc.paths, vec!["/.well-known/t3/environment", "/api/health"]);
+        assert!(hc.matches_path("/.well-known/t3/environment"));
+        assert!(hc.matches_path("/api/health"));
+        assert!(!hc.matches_path("/other"));
+        assert_eq!(hc.fallback_after, Duration::from_millis(250));
+        assert_eq!(hc.max_age, Duration::from_secs(90));
+        assert_eq!(hc.max_response_bytes, 4096);
+
+        // Invalid paths (missing leading '/', '?', '#', or whitespace) fail validation.
+        for bad_path in [
+            "well-known/t3/environment",
+            "/.well-known/t3/environment?foo=1",
+            "/.well-known/t3/environment#frag",
+            "/bad path",
+            "/bad\tpath",
+        ] {
+            assert!(
+                RuntimeConfig::from_config(&Config::parse_from(
+                    base.into_iter().chain(["--hold-cache-path", bad_path]),
+                ))
+                .is_err(),
+                "expected invalid --hold-cache-path '{bad_path}' to fail"
+            );
+        }
     }
 }

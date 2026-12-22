@@ -11,6 +11,7 @@ pub struct Metrics {
     pub failed_handovers_total: AtomicU64,
     pub buffered_drops_total: AtomicU64,
     pub hold_app_pongs_total: AtomicU64,
+    pub hold_cache_hits_total: AtomicU64,
     pub ws_ticket_remints_total: AtomicU64,
     pub ws_ticket_remint_failures_total: AtomicU64,
     pub http_requests_total: AtomicU64,
@@ -95,6 +96,17 @@ impl Metrics {
             out,
             "ws_relay_hold_app_pongs_total {}",
             self.hold_app_pongs_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_hold_cache_hits_total Total cached HTTP responses served during upstream handover gaps."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_hold_cache_hits_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_hold_cache_hits_total {}",
+            self.hold_cache_hits_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

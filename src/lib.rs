@@ -1,4 +1,5 @@
 pub mod config;
+pub mod hold_cache;
 pub mod http_proxy;
 pub mod metrics;
 pub mod recorder;
@@ -17,6 +18,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::config::RuntimeConfig;
+use crate::hold_cache::HoldCacheStore;
 use crate::http_proxy::handle_request;
 use crate::metrics::Metrics;
 use crate::ticket_store::WsTicketStore;
@@ -45,6 +47,10 @@ pub async fn serve_with_ticket_store(
 ) -> std::io::Result<()> {
     let config = Arc::new(config);
     let metrics = Arc::new(Metrics::default());
+    let hold_cache = config
+        .hold_cache
+        .as_ref()
+        .map(|_| Arc::new(HoldCacheStore::new()));
     let mut connections = JoinSet::new();
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
 
@@ -95,6 +101,7 @@ pub async fn serve_with_ticket_store(
                         let cfg = Arc::clone(&config);
                         let m = Arc::clone(&metrics);
                         let ts = ticket_store.clone();
+                        let hc = hold_cache.clone();
                         let mut conn_shutdown = shutdown_rx.clone();
                         let svc_shutdown = shutdown_rx.clone();
                         let conn_drain = drain_tx.clone();
@@ -108,6 +115,7 @@ pub async fn serve_with_ticket_store(
                                     Arc::clone(&cfg),
                                     Arc::clone(&m),
                                     ts.clone(),
+                                    hc.clone(),
                                     svc_shutdown.clone(),
                                     conn_drain.clone(),
                                 )
