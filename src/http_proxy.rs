@@ -613,8 +613,7 @@ async fn proxy_hold_cached_http(
                 let (mut resp_parts, resp_body) = resp.into_parts();
                 strip_hop_by_hop_headers(&mut resp_parts.headers);
 
-                let cacheable = resp_parts.status == StatusCode::OK
-                    && !resp_parts.headers.contains_key(http::header::SET_COOKIE);
+                let cacheable = is_hold_cacheable_response(resp_parts.status, &resp_parts.headers);
                 if parts.method == Method::GET && cacheable {
                     let exceeds_cl = resp_parts
                         .headers
@@ -626,8 +625,13 @@ async fn proxy_hold_cached_http(
                         return Response::from_parts(resp_parts, resp_body.boxed());
                     }
 
-                    let body_remaining = deadline.saturating_duration_since(Instant::now());
-                    let body_res = if cached.is_some() && !body_remaining.is_zero() {
+                    let body_res = if cached.is_some() {
+                        let body_remaining = deadline.saturating_duration_since(Instant::now());
+                        if body_remaining.is_zero() {
+                            last_err =
+                                "timed out before reading upstream response body".to_string();
+                            break;
+                        }
                         tokio::time::timeout(
                             body_remaining,
                             collect_body_bounded(resp_body, hc_cfg.max_response_bytes),
@@ -871,20 +875,35 @@ async fn connect_http_upstream_buffered(
         if *shutdown.borrow() {
             return Err("relay shutting down".to_string());
         }
-        let last_err = match TcpStream::connect(&addr).await {
-            Ok(stream) => {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("tcp connect to {addr} timed out"));
+        }
+        let last_err = match tokio::time::timeout(remaining, TcpStream::connect(&addr)).await {
+            Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-                    Ok((sender, conn)) => {
+                let handshake_remaining = deadline.saturating_duration_since(Instant::now());
+                if handshake_remaining.is_zero() {
+                    return Err("http1 handshake timed out".to_string());
+                }
+                match tokio::time::timeout(
+                    handshake_remaining,
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+                )
+                .await
+                {
+                    Ok(Ok((sender, conn))) => {
                         tokio::spawn(async move {
                             let _ = conn.await;
                         });
                         return Ok(sender);
                     }
-                    Err(err) => format!("http1 handshake failed: {err}"),
+                    Ok(Err(err)) => format!("http1 handshake failed: {err}"),
+                    Err(_) => return Err("http1 handshake timed out".to_string()),
                 }
             }
-            Err(err) => format!("tcp connect to {addr} failed: {err}"),
+            Ok(Err(err)) => format!("tcp connect to {addr} failed: {err}"),
+            Err(_) => return Err(format!("tcp connect to {addr} timed out")),
         };
 
         let now = Instant::now();
@@ -916,20 +935,35 @@ async fn connect_http_upstream(
         if *shutdown.borrow() {
             return Err("relay shutting down".to_string());
         }
-        let last_err = match TcpStream::connect(&addr).await {
-            Ok(stream) => {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("tcp connect to {addr} timed out"));
+        }
+        let last_err = match tokio::time::timeout(remaining, TcpStream::connect(&addr)).await {
+            Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-                    Ok((sender, conn)) => {
+                let handshake_remaining = deadline.saturating_duration_since(Instant::now());
+                if handshake_remaining.is_zero() {
+                    return Err("http1 handshake timed out".to_string());
+                }
+                match tokio::time::timeout(
+                    handshake_remaining,
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+                )
+                .await
+                {
+                    Ok(Ok((sender, conn))) => {
                         tokio::spawn(async move {
                             let _ = conn.await;
                         });
                         return Ok(sender);
                     }
-                    Err(err) => format!("http1 handshake failed: {err}"),
+                    Ok(Err(err)) => format!("http1 handshake failed: {err}"),
+                    Err(_) => return Err("http1 handshake timed out".to_string()),
                 }
             }
-            Err(err) => format!("tcp connect to {addr} failed: {err}"),
+            Ok(Err(err)) => format!("tcp connect to {addr} failed: {err}"),
+            Err(_) => return Err(format!("tcp connect to {addr} timed out")),
         };
 
         let now = Instant::now();
@@ -947,6 +981,58 @@ async fn connect_http_upstream(
         }
         delay = (delay * 2).min(config.reconnect_max);
     }
+}
+
+fn is_hold_cacheable_response(status: StatusCode, headers: &http::HeaderMap) -> bool {
+    if status != StatusCode::OK {
+        return false;
+    }
+    if headers.contains_key(http::header::SET_COOKIE) {
+        return false;
+    }
+    for val in headers.get_all(http::header::CACHE_CONTROL) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        for token in s.split(|c: char| c == ',' || c == ';' || c == '=' || c.is_ascii_whitespace())
+        {
+            if token.eq_ignore_ascii_case("private") || token.eq_ignore_ascii_case("no-store") {
+                return false;
+            }
+        }
+    }
+    for val in headers.get_all(http::header::VARY) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        for token in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            if token.eq_ignore_ascii_case("cookie")
+                || token.eq_ignore_ascii_case("authorization")
+                || token == "*"
+            {
+                return false;
+            }
+        }
+    }
+    for val in headers.get_all(http::header::CONTENT_ENCODING) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        let mut saw_token = false;
+        for token in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            if token.is_empty() {
+                continue;
+            }
+            saw_token = true;
+            if !token.eq_ignore_ascii_case("identity") {
+                return false;
+            }
+        }
+        if !saw_token {
+            return false;
+        }
+    }
+    true
 }
 
 fn sanitize_request_headers(
@@ -1127,5 +1213,127 @@ mod tests {
             collect_body_bounded(oversized, 5).await,
             Err(BodyCollectError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn hold_cache_rejects_private_cache_hazards() {
+        assert!(is_hold_cacheable_response(
+            StatusCode::OK,
+            &http::HeaderMap::new()
+        ));
+        assert!(!is_hold_cacheable_response(
+            StatusCode::NO_CONTENT,
+            &http::HeaderMap::new()
+        ));
+
+        let mut set_cookie = http::HeaderMap::new();
+        set_cookie.insert(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("sid=1; HttpOnly"),
+        );
+        assert!(!is_hold_cacheable_response(StatusCode::OK, &set_cookie));
+
+        for cc in [
+            "private",
+            "Public, PRIVATE, max-age=60",
+            "private=\"Set-Cookie\"",
+            "no-store",
+            "no-cache, No-Store; must-revalidate",
+        ] {
+            let mut h = http::HeaderMap::new();
+            h.insert(http::header::CACHE_CONTROL, HeaderValue::from_static(cc));
+            assert!(
+                !is_hold_cacheable_response(StatusCode::OK, &h),
+                "Cache-Control '{cc}' must not be cached"
+            );
+        }
+
+        let mut cc_ok = http::HeaderMap::new();
+        cc_ok.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
+        assert!(is_hold_cacheable_response(StatusCode::OK, &cc_ok));
+
+        for vary in [
+            "Cookie",
+            "Origin, cookie",
+            "Authorization",
+            "*",
+            "Accept-Encoding, *",
+        ] {
+            let mut h = http::HeaderMap::new();
+            h.insert(http::header::VARY, HeaderValue::from_static(vary));
+            assert!(
+                !is_hold_cacheable_response(StatusCode::OK, &h),
+                "Vary '{vary}' must not be cached"
+            );
+        }
+
+        let mut vary_ok = http::HeaderMap::new();
+        vary_ok.insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding, Origin"),
+        );
+        assert!(is_hold_cacheable_response(StatusCode::OK, &vary_ok));
+
+        for enc in ["gzip", "br", "deflate", "gzip, identity", ""] {
+            let mut h = http::HeaderMap::new();
+            h.insert(
+                http::header::CONTENT_ENCODING,
+                HeaderValue::from_static(enc),
+            );
+            assert!(
+                !is_hold_cacheable_response(StatusCode::OK, &h),
+                "Content-Encoding '{enc}' must not be cached"
+            );
+        }
+
+        for enc in ["identity", "IDENTITY", " identity "] {
+            let mut h = http::HeaderMap::new();
+            h.insert(
+                http::header::CONTENT_ENCODING,
+                HeaderValue::from_static(enc),
+            );
+            assert!(
+                is_hold_cacheable_response(StatusCode::OK, &h),
+                "Content-Encoding '{enc}' should be cacheable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_http_upstream_buffered_returns_on_expired_deadline() {
+        use clap::Parser;
+
+        let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let cli = crate::config::Config::parse_from([
+            "ws-relay",
+            "--upstream",
+            &format!("http://{addr}"),
+            "--reconnect-initial-ms",
+            "500",
+            "--reconnect-max-ms",
+            "500",
+        ]);
+        let cfg = RuntimeConfig::from_config(&cli).unwrap();
+        let (_tx, rx) = watch::channel(false);
+
+        let expired_deadline = Instant::now();
+        let res = connect_http_upstream_buffered(&cfg, expired_deadline, rx.clone()).await;
+        assert!(res.is_err());
+
+        let short_deadline = Instant::now() + Duration::from_millis(60);
+        let start = Instant::now();
+        let res = connect_http_upstream_buffered(&cfg, short_deadline, rx).await;
+        assert!(res.is_err());
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "connect_http_upstream_buffered exceeded short deadline: {:?}",
+            start.elapsed()
+        );
     }
 }

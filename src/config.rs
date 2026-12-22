@@ -587,4 +587,57 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn hold_cache_config_validates_paths() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        // Empty default and whitespace-only values leave hold_cache disabled.
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
+        assert!(cfg.hold_cache.is_none());
+
+        let cfg_blank = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--hold-cache-path", "   "]),
+        ))
+        .unwrap();
+        assert!(cfg_blank.hold_cache.is_none());
+
+        // Valid paths populate HoldCacheConfig.
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--hold-cache-path",
+            "/.well-known/t3/environment, /api/health",
+            "--hold-cache-fallback-ms",
+            "250",
+            "--hold-cache-max-age-secs",
+            "90",
+            "--hold-cache-max-response-bytes",
+            "4096",
+        ])))
+        .unwrap();
+        let hc = cfg.hold_cache.expect("hold_cache enabled");
+        assert_eq!(hc.paths, vec!["/.well-known/t3/environment", "/api/health"]);
+        assert!(hc.matches_path("/.well-known/t3/environment"));
+        assert!(hc.matches_path("/api/health"));
+        assert!(!hc.matches_path("/other"));
+        assert_eq!(hc.fallback_after, Duration::from_millis(250));
+        assert_eq!(hc.max_age, Duration::from_secs(90));
+        assert_eq!(hc.max_response_bytes, 4096);
+
+        // Invalid paths (missing leading '/', '?', '#', or whitespace) fail validation.
+        for bad_path in [
+            "well-known/t3/environment",
+            "/.well-known/t3/environment?foo=1",
+            "/.well-known/t3/environment#frag",
+            "/bad path",
+            "/bad\tpath",
+        ] {
+            assert!(
+                RuntimeConfig::from_config(&Config::parse_from(
+                    base.into_iter().chain(["--hold-cache-path", bad_path]),
+                ))
+                .is_err(),
+                "expected invalid --hold-cache-path '{bad_path}' to fail"
+            );
+        }
+    }
 }
