@@ -24,13 +24,11 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{WebSocketStream, client_async};
 use tracing::{debug, info, warn};
 
-use crate::config::RuntimeConfig;
+use crate::config::{RuntimeConfig, WsTicketMintConfig};
 use crate::http_proxy::{RemintError, remint_ws_ticket_once};
 use crate::metrics::Metrics;
 use crate::recorder::{FrameBuffer, FrameRecorder, ObserveOutcome};
-use crate::ticket_store::{
-    TicketLease, WsTicketStore, extract_query_param, has_query_param, replace_query_param,
-};
+use crate::ticket_store::{TicketLease, WsTicketStore, extract_query_param, replace_query_param};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
@@ -142,19 +140,47 @@ impl UpstreamConnectSpec {
         })
     }
 
-    fn has_dpop_auth_header(&self) -> bool {
+    fn has_dpop_authorization(&self) -> bool {
         self.forwarded_headers.iter().any(|(name, val)| {
-            (name.as_str() == "authorization"
+            name.as_str() == "authorization"
                 && val
                     .to_str()
                     .ok()
-                    .is_some_and(|s| s.len() > 5 && s[..5].eq_ignore_ascii_case("dpop ")))
-                || (name.as_str() == "dpop" && !val.is_empty())
+                    .is_some_and(|s| s.len() > 5 && s[..5].eq_ignore_ascii_case("dpop "))
         })
     }
 
+    fn has_dpop_auth_header(&self) -> bool {
+        self.has_dpop_authorization()
+            || self
+                .forwarded_headers
+                .iter()
+                .any(|(name, val)| name.as_str() == "dpop" && !val.is_empty())
+    }
+
     fn has_persistent_credential(&self) -> bool {
-        self.has_cookie_auth() || self.has_bearer_auth() || self.has_dpop_auth_header()
+        self.has_cookie_auth() || self.has_bearer_auth() || self.has_dpop_authorization()
+    }
+
+    fn attach_ticket_lease_if_eligible(
+        &mut self,
+        mint_cfg: Option<&WsTicketMintConfig>,
+        ticket_store: Option<&Arc<WsTicketStore>>,
+    ) {
+        let (Some(mint_cfg), Some(store)) = (mint_cfg, ticket_store) else {
+            return;
+        };
+        let Some(ticket) = extract_query_param(&self.ws_uri, &mint_cfg.query_param) else {
+            return;
+        };
+        if self.has_persistent_credential() {
+            store.discard_pending(&ticket);
+        } else {
+            // `WsTicketStore` only records credentials from non-DPoP reusable Bearer/Cookie mint
+            // POSTs (`MintCredential::has_capturable_credential`), so attaching by ticket is safe
+            // even when the initial WebSocket URI also carried a one-shot `dpop` query parameter.
+            self.ticket_lease = store.attach(&ticket);
+        }
     }
 
     fn redacted_uri(&self) -> String {
@@ -184,10 +210,18 @@ impl UpstreamConnectSpec {
         }
 
         // When a stored mint credential lease is attached for re-minting on reconnect, strip the
-        // initial short-lived ticket from the base URI so an expired ticket is never replayed.
+        // initial short-lived ticket and any one-shot `dpop` proof from the reconnect spec so
+        // neither an expired ticket nor a stale proof is replayed alongside the freshly minted
+        // ticket.
         if self.ticket_lease.is_some() {
             let param = ticket_query_param.unwrap_or("wsTicket");
-            self.ws_uri = strip_query_params(&self.ws_uri, &[param]);
+            let mut drop_keys = vec![param, "dpop"];
+            if param != "wsTicket" {
+                drop_keys.push("wsTicket");
+            }
+            self.ws_uri = strip_query_params(&self.ws_uri, &drop_keys);
+            self.forwarded_headers
+                .retain(|(name, _)| name.as_str() != "dpop");
         }
     }
 }
@@ -280,22 +314,12 @@ pub async fn handle_websocket_upgrade(
         }
     };
 
-    if let (Some(mint_cfg), Some(store)) = (&config.ws_ticket_mint, ticket_store.as_ref())
-        && let Some(ticket) = extract_query_param(&spec.ws_uri, &mint_cfg.query_param)
-    {
-        if spec.has_persistent_credential()
-            || has_query_param(&spec.ws_uri, "dpop")
-            || spec.has_dpop_auth_header()
-        {
-            store.discard_pending(&ticket);
-        } else {
-            spec.ticket_lease = store.attach(&ticket);
-        }
-    }
+    spec.attach_ticket_lease_if_eligible(config.ws_ticket_mint.as_ref(), ticket_store.as_ref());
 
     // Strip short-lived `wsTicket` on subsequent handover reconnects when a persistent credential
     // (Cookie or Authorization header) or a re-mint lease is present. Only strip `dpop` when
-    // Cookie-only auth is present; proof-bound Bearer/DPoP credentials retain `dpop`.
+    // Cookie-only auth or a non-DPoP ticket re-mint lease is used; proof-bound Bearer/DPoP
+    // credentials retain `dpop`.
     spec.prepare_for_reconnect(
         config
             .ws_ticket_mint
@@ -1134,6 +1158,108 @@ mod tests {
         );
         drop(ticket_leased);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn attach_ticket_lease_handles_dpop_query_param_with_ws_ticket_without_discarding_lease() {
+        let store = Arc::new(WsTicketStore::new(8, Duration::from_secs(60)));
+        let mint_cfg = WsTicketMintConfig {
+            mint_paths: vec!["/api/auth/websocket-ticket/rpc".to_string()],
+            query_param: "wsTicket".to_string(),
+            response_field_path: vec!["ticket".to_string()],
+            cache_max_entries: 8,
+            pending_ttl: Duration::from_secs(60),
+            max_response_bytes: 16_384,
+        };
+
+        let mut mint_headers = http::HeaderMap::new();
+        mint_headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-desktop"),
+        );
+        let cred = crate::ticket_store::MintCredential::from_http_request(
+            &"/api/auth/websocket-ticket/rpc".parse().unwrap(),
+            &mint_headers,
+            Bytes::new(),
+        )
+        .unwrap();
+        store.insert("ticket-with-dpop".to_string(), cred);
+
+        // Initial WS URI carries both wsTicket and one-shot dpop query param (no persistent
+        // Cookie/Authorization header). Lease must attach instead of being discarded, and
+        // prepare_for_reconnect must strip both the expired wsTicket and stale dpop so reconnect
+        // re-mints cleanly without replaying either into a 401.
+        let mut spec = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq:3773/ws?wsTicket=ticket-with-dpop&dpop=stale-proof&orchestrationProtocol=2"
+                .to_string(),
+            forwarded_headers: vec![
+                (HOST, HeaderValue::from_static("t3.hq.dynacom.dev")),
+                (
+                    HeaderName::from_static("dpop"),
+                    HeaderValue::from_static("stale-header-proof"),
+                ),
+            ],
+            ticket_lease: None,
+        };
+        spec.attach_ticket_lease_if_eligible(Some(&mint_cfg), Some(&store));
+        assert!(
+            spec.ticket_lease.is_some(),
+            "reusable minted ticket lease must attach even when dpop query param is present"
+        );
+        spec.prepare_for_reconnect(Some(&mint_cfg.query_param));
+        assert_eq!(
+            spec.ws_uri, "ws://t3-hq:3773/ws?orchestrationProtocol=2",
+            "both expired wsTicket and stale dpop must be stripped before reconnect re-mint"
+        );
+        assert!(
+            spec.forwarded_headers
+                .iter()
+                .all(|(name, _)| name.as_str() != "dpop"),
+            "stale bare dpop header must be stripped when re-minting with non-DPoP lease"
+        );
+        drop(spec);
+        assert!(store.is_empty());
+
+        // When persistent Cookie auth is present alongside wsTicket + dpop, discard the pending
+        // ticket entry and strip wsTicket + dpop so Cookie auth is used on reconnect.
+        let cred_cookie = crate::ticket_store::MintCredential::from_http_request(
+            &"/api/auth/websocket-ticket/rpc".parse().unwrap(),
+            &mint_headers,
+            Bytes::new(),
+        )
+        .unwrap();
+        store.insert("ticket-cookie".to_string(), cred_cookie);
+        let mut cookie_spec = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri:
+                "ws://t3-hq:3773/ws?wsTicket=ticket-cookie&dpop=stale-proof&orchestrationProtocol=2"
+                    .to_string(),
+            forwarded_headers: vec![(
+                http::header::COOKIE,
+                HeaderValue::from_static("t3_session=longlived"),
+            )],
+            ticket_lease: None,
+        };
+        cookie_spec.attach_ticket_lease_if_eligible(Some(&mint_cfg), Some(&store));
+        assert!(cookie_spec.ticket_lease.is_none());
+        assert!(store.is_empty());
+        cookie_spec.prepare_for_reconnect(Some(&mint_cfg.query_param));
+        assert_eq!(
+            cookie_spec.ws_uri,
+            "ws://t3-hq:3773/ws?orchestrationProtocol=2"
+        );
+
+        // When a ticket was NOT stored (for example a DPoP-bound mint POST rejected by
+        // MintCredential::has_capturable_credential), attach returns None safely.
+        let mut uncaptured = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri: "ws://t3-hq:3773/ws?wsTicket=uncaptured-dpop-ticket&dpop=proof".to_string(),
+            forwarded_headers: vec![(HOST, HeaderValue::from_static("t3.hq.dynacom.dev"))],
+            ticket_lease: None,
+        };
+        uncaptured.attach_ticket_lease_if_eligible(Some(&mint_cfg), Some(&store));
+        assert!(uncaptured.ticket_lease.is_none());
     }
 
     #[test]

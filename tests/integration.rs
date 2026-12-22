@@ -178,6 +178,7 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -399,6 +400,7 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -560,6 +562,7 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -709,6 +712,7 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -795,6 +799,7 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -996,6 +1001,7 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1066,6 +1072,7 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1165,6 +1172,7 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1273,6 +1281,7 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1416,6 +1425,7 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1692,6 +1702,7 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -1983,6 +1994,7 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         hold_cache_fallback_ms: 400,
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -2081,6 +2093,168 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         "must fail closed on mint rejection without dialing WS with stale ticket"
     );
 
+    let _ = stop_b.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_b).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handover() {
+    use http::header::AUTHORIZATION;
+    use std::sync::Arc;
+    use ws_relay::serve_with_ticket_store;
+    use ws_relay::ticket_store::WsTicketStore;
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let bearer_value = "Bearer desktop-secret-token-dpop-case";
+
+    // Pod A mints and accepts `ticket-v1`.
+    let (stop_a, handle_a) = start_ticket_auth_upstream(
+        upstream_addr,
+        "A",
+        bearer_value,
+        "ticket-v1",
+        "ticket-v1",
+        ev_tx.clone(),
+    )
+    .await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec!["/api/auth/websocket-ticket/rpc".to_string()],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 64,
+        ws_ticket_pending_ttl_secs: 60,
+        ws_ticket_max_response_bytes: 16_384,
+        hold_cache_path: vec![],
+        hold_cache_fallback_ms: 400,
+        hold_cache_max_age_secs: 300,
+        hold_cache_max_response_bytes: 65_536,
+        hold_cache_max_options_entries: 256,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve_with_ticket_store(
+        runtime_cfg,
+        relay_listener,
+        shutdown_rx,
+        Some(Arc::clone(&ticket_store)),
+    ));
+
+    // 1. Client mints initial wsTicket with reusable Bearer credential (no DPoP header on mint).
+    let stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mint_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/websocket-ticket/rpc")
+        .header(HOST, "t3.hq.dynacom.dev")
+        .header(AUTHORIZATION, bearer_value)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mint_resp = sender.send_request(mint_req).await.unwrap();
+    assert_eq!(mint_resp.status(), StatusCode::OK);
+    let _ = mint_resp.into_body().collect().await.unwrap();
+    assert_eq!(ticket_store.len(), 1);
+    let _ = ev_rx.recv().await; // A:mint_ok
+
+    // 2. Client connects WebSocket carrying BOTH `wsTicket=ticket-v1` and `dpop=stale-proof`
+    // (no Cookie/Authorization header on WS upgrade).
+    let mut ws_req =
+        format!("ws://{relay_addr}/ws?wsTicket=ticket-v1&dpop=stale-proof&orchestrationProtocol=2")
+            .into_client_request()
+            .unwrap();
+    ws_req
+        .headers_mut()
+        .insert(HOST, "t3.hq.dynacom.dev".parse().unwrap());
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("initial WS connect with wsTicket + dpop");
+    let _ = ev_rx.recv().await; // A:ws_accepted
+
+    // Ticket lease must stay attached in store (not discarded).
+    assert_eq!(ticket_store.len(), 1);
+
+    // 3. Roll upstream from Pod A to Pod B (which rejects expired `ticket-v1` with 401 and only
+    // accepts freshly minted `ticket-v2`).
+    let _ = stop_a.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_a).await;
+
+    let (stop_b, handle_b) = start_ticket_auth_upstream(
+        upstream_addr,
+        "B",
+        bearer_value,
+        "ticket-v2",
+        "ticket-v2",
+        ev_tx,
+    )
+    .await;
+
+    client_ws
+        .send(Message::Text("after-dpop-handover".into()))
+        .await
+        .unwrap();
+    let reply_b = tokio::time::timeout(Duration::from_secs(3), client_ws.next())
+        .await
+        .expect("client reply from Pod B timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_b, Message::Text("B:after-dpop-handover".into()));
+
+    let ev_mint_b = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_mint_b, "B:mint_ok:host=t3.hq.dynacom.dev");
+
+    let ev_ws_b = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev_ws_b, "B:ws_accepted:uri=/ws?orchestrationProtocol=2&wsTicket=ticket-v2:has_auth=false",
+        "reconnect URI must carry freshly minted wsTicket and omit stale dpop"
+    );
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(metrics_body.contains("ws_relay_ws_ticket_remints_total 1"));
+    assert!(metrics_body.contains("ws_relay_seamless_handovers_total 1"));
+    assert!(metrics_body.contains("ws_relay_failed_handovers_total 0"));
+
+    let _ = client_ws.close(None).await;
     let _ = stop_b.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), handle_b).await;
     let _ = shutdown_tx.send(true);

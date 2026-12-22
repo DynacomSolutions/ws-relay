@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::config::{HoldCacheConfig, RuntimeConfig, WsTicketMintConfig};
-use crate::hold_cache::HoldCacheStore;
+use crate::hold_cache::{HoldCacheKey, HoldCacheStore, filter_options_cache_headers};
 use crate::metrics::Metrics;
 use crate::ticket_store::{MintCredential, WsTicketStore, extract_ticket_from_json};
 use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade, redact_uri};
@@ -153,16 +153,24 @@ async fn proxy_http_streaming(
         parts.uri = new_uri;
     }
 
-    // Opt-in hold-window fallback cache for configured read-only metadata/probe paths.
-    // Proxies live requests when upstream is reachable and refreshes the cached 200 OK body.
-    // During an upstream handover gap, serves the fresh cached response after `fallback_after`
-    // so short-budget client probes do not time out.
-    if matches!(parts.method, Method::GET | Method::HEAD)
+    // Opt-in hold-window fallback cache for configured read-only metadata/probe paths and their
+    // CORS OPTIONS preflights. Proxies live requests when upstream is reachable and refreshes the
+    // cached 200 OK (or 200/204 for OPTIONS) response. During an upstream handover gap, serves the
+    // fresh cached response after `fallback_after` so short-budget client probes and preflights do
+    // not time out.
+    if matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
         && parts.uri.query().is_none()
+        && (parts.method != Method::OPTIONS
+            || should_buffer_idempotent_body(&parts.headers, &body, 0))
         && let (Some(hc_cfg), Some(hc_store)) = (&config.hold_cache, hold_cache.as_ref())
         && hc_cfg.matches_path(parts.uri.path())
+        && let Some(cache_key) =
+            HoldCacheKey::for_request(&parts.method, parts.uri.path(), &parts.headers)
     {
-        return proxy_hold_cached_http(parts, config, hc_cfg, hc_store, metrics, shutdown).await;
+        return proxy_hold_cached_http(
+            parts, cache_key, config, hc_cfg, hc_store, metrics, shutdown,
+        )
+        .await;
     }
 
     // Opt-in WebSocket ticket mint interception: when configured and the POST request carries
@@ -528,17 +536,18 @@ where
     Ok(out.freeze())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_hold_cached_http(
     parts: http::request::Parts,
+    cache_key: HoldCacheKey,
     config: &RuntimeConfig,
     hc_cfg: &HoldCacheConfig,
     hc_store: &HoldCacheStore,
     metrics: &Metrics,
     mut shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
-    let path = parts.uri.path().to_string();
     let redacted_uri = redact_uri(&parts.uri);
-    let cached = hc_store.get_fresh(&path, hc_cfg.max_age);
+    let cached = hc_store.get_fresh(&cache_key, hc_cfg.max_age);
     let attempt_timeout = if cached.is_some() {
         hc_cfg.fallback_after.min(config.reconnect_timeout)
     } else {
@@ -581,9 +590,9 @@ async fn proxy_hold_cached_http(
             .version(parts.version);
         if let Some(headers) = req_builder.headers_mut() {
             *headers = parts.headers.clone();
-            if parts.method == Method::GET {
-                // Request uncompressed identity encoding so the cached payload is safe to serve
-                // to any subsequent client regardless of its Accept-Encoding header.
+            if matches!(parts.method, Method::GET | Method::OPTIONS) {
+                // Request uncompressed identity encoding so cached payloads are safe to serve to
+                // any subsequent client regardless of its Accept-Encoding header.
                 headers.insert(
                     http::header::ACCEPT_ENCODING,
                     HeaderValue::from_static("identity"),
@@ -613,8 +622,28 @@ async fn proxy_hold_cached_http(
                 let (mut resp_parts, resp_body) = resp.into_parts();
                 strip_hop_by_hop_headers(&mut resp_parts.headers);
 
-                let cacheable = is_hold_cacheable_response(resp_parts.status, &resp_parts.headers);
-                if parts.method == Method::GET && cacheable {
+                let cacheable = is_hold_cacheable_response(
+                    &parts.method,
+                    resp_parts.status,
+                    &resp_parts.headers,
+                );
+                if matches!(parts.method, Method::GET | Method::OPTIONS) && cacheable {
+                    if resp_parts.status == StatusCode::NO_CONTENT {
+                        let mut cached_headers = filter_options_cache_headers(&resp_parts.headers);
+                        HoldCacheStore::normalize_content_length(
+                            &mut cached_headers,
+                            StatusCode::NO_CONTENT,
+                            0,
+                        );
+                        hc_store.insert(cache_key, resp_parts.status, cached_headers, Bytes::new());
+                        return Response::from_parts(
+                            resp_parts,
+                            Full::new(Bytes::new())
+                                .map_err(|never| match never {})
+                                .boxed(),
+                        );
+                    }
+
                     let exceeds_cl = resp_parts
                         .headers
                         .get(CONTENT_LENGTH)
@@ -643,14 +672,27 @@ async fn proxy_hold_cached_http(
 
                     match body_res {
                         Ok(Ok(resp_bytes)) => {
-                            resp_parts.headers.remove(http::header::TRANSFER_ENCODING);
-                            resp_parts
-                                .headers
-                                .insert(CONTENT_LENGTH, HeaderValue::from(resp_bytes.len()));
-                            hc_store.insert(
-                                path,
+                            HoldCacheStore::normalize_content_length(
+                                &mut resp_parts.headers,
                                 resp_parts.status,
-                                resp_parts.headers.clone(),
+                                resp_bytes.len(),
+                            );
+                            let cached_headers = if parts.method == Method::OPTIONS {
+                                let mut filtered =
+                                    filter_options_cache_headers(&resp_parts.headers);
+                                HoldCacheStore::normalize_content_length(
+                                    &mut filtered,
+                                    resp_parts.status,
+                                    resp_bytes.len(),
+                                );
+                                filtered
+                            } else {
+                                resp_parts.headers.clone()
+                            };
+                            hc_store.insert(
+                                cache_key,
+                                resp_parts.status,
+                                cached_headers,
                                 resp_bytes.clone(),
                             );
                             return Response::from_parts(
@@ -713,7 +755,17 @@ async fn proxy_hold_cached_http(
         metrics
             .hold_cache_hits_total
             .fetch_add(1, Ordering::Relaxed);
-        debug!(uri = %redacted_uri, error = %last_err, "serving cached response during upstream handover gap");
+        if parts.method == Method::OPTIONS {
+            metrics
+                .hold_cache_options_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        debug!(
+            method = %parts.method,
+            uri = %redacted_uri,
+            error = %last_err,
+            "serving cached response during upstream handover gap"
+        );
         let mut resp_builder = Response::builder().status(entry.status);
         if let Some(headers) = resp_builder.headers_mut() {
             *headers = entry.headers;
@@ -722,7 +774,7 @@ async fn proxy_hold_cached_http(
                 HeaderValue::from_static("hold-stale"),
             );
         }
-        let resp_bytes = if parts.method == Method::HEAD {
+        let resp_bytes = if parts.method == Method::HEAD || entry.status == StatusCode::NO_CONTENT {
             Bytes::new()
         } else {
             entry.body
@@ -983,8 +1035,17 @@ async fn connect_http_upstream(
     }
 }
 
-fn is_hold_cacheable_response(status: StatusCode, headers: &http::HeaderMap) -> bool {
-    if status != StatusCode::OK {
+fn is_hold_cacheable_response(
+    method: &Method,
+    status: StatusCode,
+    headers: &http::HeaderMap,
+) -> bool {
+    let status_ok = if *method == Method::OPTIONS {
+        matches!(status, StatusCode::OK | StatusCode::NO_CONTENT)
+    } else {
+        status == StatusCode::OK
+    };
+    if !status_ok {
         return false;
     }
     if headers.contains_key(http::header::SET_COOKIE) {
@@ -1218,11 +1279,28 @@ mod tests {
     #[test]
     fn hold_cache_rejects_private_cache_hazards() {
         assert!(is_hold_cacheable_response(
+            &Method::GET,
             StatusCode::OK,
             &http::HeaderMap::new()
         ));
         assert!(!is_hold_cacheable_response(
+            &Method::GET,
             StatusCode::NO_CONTENT,
+            &http::HeaderMap::new()
+        ));
+        assert!(is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::OK,
+            &http::HeaderMap::new()
+        ));
+        assert!(is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::NO_CONTENT,
+            &http::HeaderMap::new()
+        ));
+        assert!(!is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::FORBIDDEN,
             &http::HeaderMap::new()
         ));
 
@@ -1231,7 +1309,16 @@ mod tests {
             http::header::SET_COOKIE,
             HeaderValue::from_static("sid=1; HttpOnly"),
         );
-        assert!(!is_hold_cacheable_response(StatusCode::OK, &set_cookie));
+        assert!(!is_hold_cacheable_response(
+            &Method::GET,
+            StatusCode::OK,
+            &set_cookie
+        ));
+        assert!(!is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::NO_CONTENT,
+            &set_cookie
+        ));
 
         for cc in [
             "private",
@@ -1243,8 +1330,12 @@ mod tests {
             let mut h = http::HeaderMap::new();
             h.insert(http::header::CACHE_CONTROL, HeaderValue::from_static(cc));
             assert!(
-                !is_hold_cacheable_response(StatusCode::OK, &h),
+                !is_hold_cacheable_response(&Method::GET, StatusCode::OK, &h),
                 "Cache-Control '{cc}' must not be cached"
+            );
+            assert!(
+                !is_hold_cacheable_response(&Method::OPTIONS, StatusCode::NO_CONTENT, &h),
+                "OPTIONS Cache-Control '{cc}' must not be cached"
             );
         }
 
@@ -1253,7 +1344,16 @@ mod tests {
             http::header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=60"),
         );
-        assert!(is_hold_cacheable_response(StatusCode::OK, &cc_ok));
+        assert!(is_hold_cacheable_response(
+            &Method::GET,
+            StatusCode::OK,
+            &cc_ok
+        ));
+        assert!(is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::NO_CONTENT,
+            &cc_ok
+        ));
 
         for vary in [
             "Cookie",
@@ -1265,8 +1365,12 @@ mod tests {
             let mut h = http::HeaderMap::new();
             h.insert(http::header::VARY, HeaderValue::from_static(vary));
             assert!(
-                !is_hold_cacheable_response(StatusCode::OK, &h),
+                !is_hold_cacheable_response(&Method::GET, StatusCode::OK, &h),
                 "Vary '{vary}' must not be cached"
+            );
+            assert!(
+                !is_hold_cacheable_response(&Method::OPTIONS, StatusCode::NO_CONTENT, &h),
+                "OPTIONS Vary '{vary}' must not be cached"
             );
         }
 
@@ -1275,7 +1379,16 @@ mod tests {
             http::header::VARY,
             HeaderValue::from_static("Accept-Encoding, Origin"),
         );
-        assert!(is_hold_cacheable_response(StatusCode::OK, &vary_ok));
+        assert!(is_hold_cacheable_response(
+            &Method::GET,
+            StatusCode::OK,
+            &vary_ok
+        ));
+        assert!(is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::NO_CONTENT,
+            &vary_ok
+        ));
 
         for enc in ["gzip", "br", "deflate", "gzip, identity", ""] {
             let mut h = http::HeaderMap::new();
@@ -1284,7 +1397,7 @@ mod tests {
                 HeaderValue::from_static(enc),
             );
             assert!(
-                !is_hold_cacheable_response(StatusCode::OK, &h),
+                !is_hold_cacheable_response(&Method::GET, StatusCode::OK, &h),
                 "Content-Encoding '{enc}' must not be cached"
             );
         }
@@ -1296,7 +1409,7 @@ mod tests {
                 HeaderValue::from_static(enc),
             );
             assert!(
-                is_hold_cacheable_response(StatusCode::OK, &h),
+                is_hold_cacheable_response(&Method::GET, StatusCode::OK, &h),
                 "Content-Encoding '{enc}' should be cacheable"
             );
         }
