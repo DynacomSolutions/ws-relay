@@ -166,6 +166,14 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -375,6 +383,14 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -524,6 +540,14 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -661,6 +685,14 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -735,6 +767,14 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -924,6 +964,14 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -982,6 +1030,14 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1069,6 +1125,14 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         ready_path: "/readyz".to_string(),
         metrics_path: "/metrics".to_string(),
         upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1131,4 +1195,846 @@ impl futures_util::Stream for MpscFrameStream {
     ) -> std::task::Poll<Option<Self::Item>> {
         self.0.poll_recv(cx)
     }
+}
+
+#[tokio::test]
+async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying() {
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let (rx_a_tx, mut rx_a_rx) = mpsc::unbounded_channel();
+    let upstream_a = MockWsUpstream::start(upstream_addr, "A", rx_a_tx).await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+        app_ping_match: Some(r#"{"_tag":"Ping"}"#.to_string()),
+        app_pong_frame: Some(r#"{"_tag":"Pong"}"#.to_string()),
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .expect("connect to relay");
+
+    // While upstream A is healthy, Ping is forwarded normally to upstream A (NOT intercepted).
+    let ping = r#"{"_tag":"Ping"}"#;
+    client_ws.send(Message::Text(ping.into())).await.unwrap();
+    let (_, _, seen_a) = tokio::time::timeout(Duration::from_secs(2), rx_a_rx.recv())
+        .await
+        .expect("upstream A ping timeout")
+        .expect("upstream A ping");
+    assert_eq!(seen_a, ping);
+    let reply_a = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("client reply from A timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_a, Message::Text(format!("A:{ping}").into()));
+
+    // Stop upstream A to enter the handover hold window.
+    upstream_a.stop().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Send two app Ping frames (one with whitespace variation) and one regular frame during hold.
+    client_ws.send(Message::Text(ping.into())).await.unwrap();
+    let pong_1 = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("hold pong 1 timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong_1, Message::Text(r#"{"_tag":"Pong"}"#.into()));
+
+    let buffered_msg = r#"{"_tag":"Request","id":"99"}"#;
+    client_ws
+        .send(Message::Text(buffered_msg.into()))
+        .await
+        .unwrap();
+
+    client_ws
+        .send(Message::Text(r#"{ "_tag": "Ping" }"#.into()))
+        .await
+        .unwrap();
+    let pong_2 = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("hold pong 2 timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong_2, Message::Text(r#"{"_tag":"Pong"}"#.into()));
+
+    // Bring up upstream B and verify ONLY the non-ping buffered frame is flushed (never pings).
+    let (rx_b_tx, mut rx_b_rx) = mpsc::unbounded_channel();
+    let upstream_b = MockWsUpstream::start(upstream_addr, "B", rx_b_tx).await;
+
+    let (_, _, first_b) = tokio::time::timeout(Duration::from_secs(3), rx_b_rx.recv())
+        .await
+        .expect("upstream B receive timeout")
+        .expect("upstream B message");
+    assert_eq!(first_b, buffered_msg);
+
+    let reply_b = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("client reply from B timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_b, Message::Text(format!("B:{buffered_msg}").into()));
+
+    // Send a post-handover frame and verify no queued pings preceded it.
+    let post_msg = r#"{"_tag":"After"}"#;
+    client_ws
+        .send(Message::Text(post_msg.into()))
+        .await
+        .unwrap();
+    let (_, _, second_b) = tokio::time::timeout(Duration::from_secs(2), rx_b_rx.recv())
+        .await
+        .expect("upstream B second receive timeout")
+        .expect("upstream B second message");
+    assert_eq!(second_b, post_msg);
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_hold_app_pongs_total 2"),
+        "expected 2 synthesized hold pongs in metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_seamless_handovers_total 1"),
+        "expected 1 seamless handover in metrics:\n{metrics_body}"
+    );
+
+    let _ = client_ws.close(None).await;
+    upstream_b.stop().await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let (rx_a_tx, _rx_a_rx) = mpsc::unbounded_channel();
+    let upstream_a = MockWsUpstream::start(upstream_addr, "A", rx_a_tx).await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec![],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 1024,
+        ws_ticket_pending_ttl_secs: 300,
+        ws_ticket_max_response_bytes: 65_536,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(runtime_cfg, relay_listener, shutdown_rx));
+
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .expect("connect to relay");
+
+    upstream_a.stop().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // With app ping/pong unset, sending {"_tag":"Ping"} must NOT synthesize a Pong and MUST buffer.
+    let ping = r#"{"_tag":"Ping"}"#;
+    client_ws.send(Message::Text(ping.into())).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), client_ws.next())
+            .await
+            .is_err(),
+        "default config must not synthesize app pong"
+    );
+
+    let (rx_b_tx, mut rx_b_rx) = mpsc::unbounded_channel();
+    let upstream_b = MockWsUpstream::start(upstream_addr, "B", rx_b_tx).await;
+
+    let (_, _, replayed_ping) = tokio::time::timeout(Duration::from_secs(3), rx_b_rx.recv())
+        .await
+        .expect("upstream B buffered ping timeout")
+        .expect("upstream B buffered ping");
+    assert_eq!(replayed_ping, ping);
+
+    let _ = client_ws.close(None).await;
+    upstream_b.stop().await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+/// Starts a mock upstream that serves both `POST /api/auth/websocket-ticket/rpc` (validating
+/// `Authorization: Bearer <expected_token>`) and `GET /ws?wsTicket=<allowed_ticket>` (rejecting
+/// any other or expired ticket with 401 Unauthorized).
+async fn start_ticket_auth_upstream(
+    addr: SocketAddr,
+    tag: &'static str,
+    expected_bearer: &'static str,
+    issued_ticket: &'static str,
+    accepted_ticket: &'static str,
+    event_tx: mpsc::UnboundedSender<String>,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    use http::header::{
+        AUTHORIZATION, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE,
+    };
+    use hyper::body::Incoming;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let listener = TcpListener::bind(addr).await.expect("bind ticket upstream");
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (ws_close_tx, ws_close_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        let mut conn_tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    let _ = ws_close_tx.send(true);
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let event_tx = event_tx.clone();
+                    let ws_close_rx = ws_close_rx.clone();
+                    conn_tasks.spawn(async move {
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let event_tx = event_tx.clone();
+                            let mut ws_close_rx = ws_close_rx.clone();
+                            async move {
+                                let is_ws = req
+                                    .headers()
+                                    .get(UPGRADE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+                                if is_ws {
+                                    let uri = req.uri().to_string();
+                                    let has_auth = req.headers().get(AUTHORIZATION).is_some();
+                                    let ticket = ws_relay::ticket_store::extract_query_param(
+                                        &uri, "wsTicket",
+                                    );
+                                    if ticket.as_deref() != Some(accepted_ticket) {
+                                        let _ = event_tx.send(format!(
+                                            "{tag}:ws_rejected:uri={uri}:has_auth={has_auth}"
+                                        ));
+                                        return Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::UNAUTHORIZED)
+                                                .body(Full::new(Bytes::from_static(
+                                                    b"expired ticket",
+                                                )))
+                                                .unwrap(),
+                                        );
+                                    }
+
+                                    let _ = event_tx.send(format!(
+                                        "{tag}:ws_accepted:uri={uri}:has_auth={has_auth}"
+                                    ));
+                                    let key = req
+                                        .headers()
+                                        .get(SEC_WEBSOCKET_KEY)
+                                        .unwrap()
+                                        .to_str()
+                                        .unwrap()
+                                        .to_string();
+                                    let accept = derive_accept_key(key.as_bytes());
+                                    let on_upgrade = hyper::upgrade::on(req);
+                                    tokio::spawn(async move {
+                                        if let Ok(upgraded) = on_upgrade.await {
+                                            let mut ws = WebSocketStream::from_raw_socket(
+                                                TokioIo::new(upgraded),
+                                                Role::Server,
+                                                None,
+                                            )
+                                            .await;
+                                            loop {
+                                                tokio::select! {
+                                                    _ = ws_close_rx.changed() => {
+                                                        if *ws_close_rx.borrow() {
+                                                            let _ = ws.send(Message::Close(None)).await;
+                                                            break;
+                                                        }
+                                                    }
+                                                    item = ws.next() => {
+                                                        match item {
+                                                            Some(Ok(Message::Text(text))) => {
+                                                                let _ = event_tx.send(format!("{tag}:msg:{text}"));
+                                                                if ws.send(Message::Text(format!("{tag}:{text}").into())).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                                            .header(UPGRADE, "websocket")
+                                            .header(CONNECTION, "Upgrade")
+                                            .header(SEC_WEBSOCKET_ACCEPT, accept)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    );
+                                }
+
+                                if req.method() == Method::POST
+                                    && req.uri().path() == "/api/auth/websocket-ticket/rpc"
+                                {
+                                    let auth = req
+                                        .headers()
+                                        .get(AUTHORIZATION)
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("");
+                                    let host = req
+                                        .headers()
+                                        .get(HOST)
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("");
+                                    if auth != expected_bearer {
+                                        let _ = event_tx.send(format!("{tag}:mint_rejected"));
+                                        return Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::UNAUTHORIZED)
+                                                .body(Full::new(Bytes::from_static(
+                                                    b"unauthorized",
+                                                )))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    let _ = event_tx.send(format!("{tag}:mint_ok:host={host}"));
+                                    let payload = format!(r#"{{"ticket":"{issued_ticket}"}}"#);
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(payload)))
+                                            .unwrap(),
+                                    );
+                                }
+
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+        }
+        while conn_tasks.join_next().await.is_some() {}
+    });
+
+    (shutdown_tx, handle)
+}
+
+#[tokio::test]
+async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect() {
+    use http::header::AUTHORIZATION;
+    use std::sync::Arc;
+    use ws_relay::serve_with_ticket_store;
+    use ws_relay::ticket_store::WsTicketStore;
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let bearer_value = "Bearer desktop-secret-token-alpha";
+
+    // Pod A mints and accepts `ticket-v1`.
+    let (stop_a, handle_a) = start_ticket_auth_upstream(
+        upstream_addr,
+        "A",
+        bearer_value,
+        "ticket-v1",
+        "ticket-v1",
+        ev_tx.clone(),
+    )
+    .await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 5_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+        app_ping_match: Some(r#"{"_tag":"Ping"}"#.to_string()),
+        app_pong_frame: Some(r#"{"_tag":"Pong"}"#.to_string()),
+        ws_ticket_mint_path: vec!["/api/auth/websocket-ticket/rpc".to_string()],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 64,
+        ws_ticket_pending_ttl_secs: 60,
+        ws_ticket_max_response_bytes: 16_384,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve_with_ticket_store(
+        runtime_cfg,
+        relay_listener,
+        shutdown_rx,
+        Some(Arc::clone(&ticket_store)),
+    ));
+
+    // 1. Desktop client mints initial wsTicket via HTTP POST with Authorization: Bearer.
+    let stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mint_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/websocket-ticket/rpc")
+        .header(HOST, "t3.hq0.dynacom.dev")
+        .header(AUTHORIZATION, bearer_value)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mint_resp = sender.send_request(mint_req).await.unwrap();
+    assert_eq!(mint_resp.status(), StatusCode::OK);
+    let mint_body = mint_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(mint_body, Bytes::from_static(br#"{"ticket":"ticket-v1"}"#));
+    assert_eq!(ticket_store.len(), 1);
+
+    let ev_mint_a = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_mint_a, "A:mint_ok:host=t3.hq0.dynacom.dev");
+
+    // 2. Desktop client upgrades WebSocket using ONLY `?wsTicket=ticket-v1` (no Cookie or Auth).
+    let mut ws_req = format!("ws://{relay_addr}/ws?wsTicket=ticket-v1&orchestrationProtocol=2")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert(HOST, "t3.hq0.dynacom.dev".parse().unwrap());
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("initial WS upgrade with ticket-v1");
+
+    let ev_ws_a = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev_ws_a,
+        "A:ws_accepted:uri=/ws?wsTicket=ticket-v1&orchestrationProtocol=2:has_auth=false"
+    );
+
+    client_ws
+        .send(Message::Text("before".into()))
+        .await
+        .unwrap();
+    let reply_a = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_a, Message::Text("A:before".into()));
+    let _ = ev_rx.recv().await; // A:msg:before
+
+    // 3. Stop Pod A; during handover send an app ping and verify Pong keeps the client alive.
+    let _ = stop_a.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_a).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    client_ws
+        .send(Message::Text(r#"{"_tag":"Ping"}"#.into()))
+        .await
+        .unwrap();
+    let hold_pong = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(hold_pong, Message::Text(r#"{"_tag":"Pong"}"#.into()));
+
+    // 4. Start Pod B which REJECTS expired `ticket-v1` with 401 and only accepts freshly minted `ticket-v2`.
+    let (stop_b, handle_b) = start_ticket_auth_upstream(
+        upstream_addr,
+        "B",
+        bearer_value,
+        "ticket-v2",
+        "ticket-v2",
+        ev_tx.clone(),
+    )
+    .await;
+
+    // Send a frame that must flow to Pod B once ws-relay re-mints `ticket-v2` and reconnects.
+    client_ws.send(Message::Text("after".into())).await.unwrap();
+    let reply_b = tokio::time::timeout(Duration::from_secs(3), client_ws.next())
+        .await
+        .expect("client reply from Pod B timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_b, Message::Text("B:after".into()));
+
+    let ev_mint_b = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_mint_b, "B:mint_ok:host=t3.hq0.dynacom.dev");
+
+    let ev_ws_b = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev_ws_b,
+        "B:ws_accepted:uri=/ws?orchestrationProtocol=2&wsTicket=ticket-v2:has_auth=false"
+    );
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_ws_ticket_remints_total 1"),
+        "expected 1 ticket re-mint in metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_ws_ticket_remint_failures_total 0"),
+        "expected 0 ticket re-mint failures in metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_seamless_handovers_total 1"),
+        "expected 1 seamless handover in metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_failed_handovers_total 0"),
+        "expected 0 failed handovers in metrics:\n{metrics_body}"
+    );
+    assert!(
+        !metrics_body.contains("ticket-v1")
+            && !metrics_body.contains("ticket-v2")
+            && !metrics_body.contains("desktop-secret-token-alpha"),
+        "metrics must never leak tickets or bearer tokens:\n{metrics_body}"
+    );
+
+    // 5. Perform a second handover (Pod B -> Pod C) to prove the stored credential supports
+    // multiple consecutive handovers over the same downstream WebSocket.
+    let _ = stop_b.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_b).await;
+
+    let (stop_c, handle_c) = start_ticket_auth_upstream(
+        upstream_addr,
+        "C",
+        bearer_value,
+        "ticket-v3",
+        "ticket-v3",
+        ev_tx.clone(),
+    )
+    .await;
+
+    client_ws.send(Message::Text("third".into())).await.unwrap();
+    let reply_c = tokio::time::timeout(Duration::from_secs(3), client_ws.next())
+        .await
+        .expect("client reply from Pod C timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_c, Message::Text("C:third".into()));
+
+    // Drain B:msg:after if still queued, then check C's mint and WS accept events.
+    let mut c_events = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+        if ev.starts_with("C:") {
+            c_events.push(ev);
+        }
+    }
+    assert!(
+        c_events
+            .iter()
+            .any(|e| e == "C:mint_ok:host=t3.hq0.dynacom.dev"),
+        "expected Pod C mint event, got: {c_events:?}"
+    );
+    assert!(
+        c_events.iter().any(|e| {
+            e == "C:ws_accepted:uri=/ws?orchestrationProtocol=2&wsTicket=ticket-v3:has_auth=false"
+        }),
+        "expected Pod C WS accept with ticket-v3, got: {c_events:?}"
+    );
+
+    // 6. Verify DPoP-bound mint requests are never cached in ticket_store.
+    let dpop_stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut dpop_sender, dpop_conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(dpop_stream))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = dpop_conn.await;
+    });
+    let dpop_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/websocket-ticket/rpc")
+        .header(HOST, "t3.hq0.dynacom.dev")
+        .header(AUTHORIZATION, bearer_value)
+        .header("dpop", "proof-jwt-bound")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let dpop_resp = dpop_sender.send_request(dpop_req).await.unwrap();
+    assert_eq!(dpop_resp.status(), StatusCode::OK);
+    let _ = dpop_resp.into_body().collect().await.unwrap();
+    // Only the active WS session's original ticket entry remains (no second entry added).
+    assert_eq!(ticket_store.len(), 1);
+
+    // 7. Closing the downstream WebSocket must immediately evict the stored credential.
+    let _ = client_ws.close(None).await;
+    let cleaned = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if ticket_store.is_empty() {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        cleaned,
+        "ticket_store must evict session credential on WebSocket disconnect (len={})",
+        ticket_store.len()
+    );
+
+    let _ = stop_c.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_c).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
+    use http::header::AUTHORIZATION;
+    use std::sync::Arc;
+    use ws_relay::serve_with_ticket_store;
+    use ws_relay::ticket_store::WsTicketStore;
+
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let (stop_a, handle_a) = start_ticket_auth_upstream(
+        upstream_addr,
+        "A",
+        "Bearer revoked-later-token",
+        "ticket-1",
+        "ticket-1",
+        ev_tx.clone(),
+    )
+    .await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cli = Config {
+        listen: relay_addr,
+        upstream: format!("http://{upstream_addr}"),
+        record_match: vec![],
+        unrecord_match: vec![],
+        record_key_field: None,
+        max_recorded_frames: 16,
+        max_recorded_bytes: 262_144,
+        max_buffer_frames: 16,
+        max_buffer_bytes: 65_536,
+        max_http_retry_body_bytes: 1_048_576,
+        reconnect_initial_ms: 25,
+        reconnect_max_ms: 100,
+        reconnect_timeout_ms: 30_000,
+        http_retry_attempts: 3,
+        http_retry_delay_ms: 20,
+        health_path: "/healthz".to_string(),
+        ready_path: "/readyz".to_string(),
+        metrics_path: "/metrics".to_string(),
+        upstream_ready_path: None,
+        app_ping_match: None,
+        app_pong_frame: None,
+        ws_ticket_mint_path: vec!["/api/auth/websocket-ticket/rpc".to_string()],
+        ws_ticket_query_param: "wsTicket".to_string(),
+        ws_ticket_response_field: "ticket".to_string(),
+        ws_ticket_cache_max_entries: 64,
+        ws_ticket_pending_ttl_secs: 60,
+        ws_ticket_max_response_bytes: 16_384,
+    };
+    let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
+    let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve_with_ticket_store(
+        runtime_cfg,
+        relay_listener,
+        shutdown_rx,
+        Some(Arc::clone(&ticket_store)),
+    ));
+
+    // Mint initial ticket via relay.
+    let stream = TcpStream::connect(relay_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mint_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/websocket-ticket/rpc")
+        .header(HOST, relay_addr.to_string())
+        .header(AUTHORIZATION, "Bearer revoked-later-token")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mint_resp = sender.send_request(mint_req).await.unwrap();
+    assert_eq!(mint_resp.status(), StatusCode::OK);
+    let _ = mint_resp.into_body().collect().await.unwrap();
+
+    // Open WS with minted ticket.
+    let (mut client_ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws?wsTicket=ticket-1"))
+            .await
+            .expect("initial WS connect");
+    assert_eq!(ticket_store.len(), 1);
+
+    // Stop Pod A and start Pod B expecting a different bearer token (so re-mint returns 401).
+    let _ = stop_a.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_a).await;
+
+    let (stop_b, handle_b) = start_ticket_auth_upstream(
+        upstream_addr,
+        "B",
+        "Bearer different-active-token",
+        "ticket-2",
+        "ticket-2",
+        ev_tx,
+    )
+    .await;
+
+    // Downstream must close promptly (<< 30s reconnect_timeout) when re-mint gets 401.
+    let frame = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("must fail closed promptly on 401 re-mint rejection");
+    assert!(
+        matches!(frame, Some(Ok(Message::Close(_))) | None),
+        "expected close frame on failed re-mint, got: {frame:?}"
+    );
+
+    let cleaned = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if ticket_store.is_empty() {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        cleaned,
+        "credential must be evicted after failed re-mint closes session"
+    );
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_ws_ticket_remint_failures_total 1"),
+        "expected 1 ticket re-mint failure in metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_failed_handovers_total 1"),
+        "expected 1 failed handover in metrics:\n{metrics_body}"
+    );
+
+    // Verify Pod B rejected the mint POST and NEVER received a WS dial with the stale ticket.
+    let mut b_events = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if ev.starts_with("B:") {
+            b_events.push(ev);
+        }
+    }
+    assert_eq!(
+        b_events,
+        vec!["B:mint_rejected".to_string()],
+        "must fail closed on mint rejection without dialing WS with stale ticket"
+    );
+
+    let _ = stop_b.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_b).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }

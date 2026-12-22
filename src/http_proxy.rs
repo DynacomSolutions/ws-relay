@@ -4,7 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, HeaderName, HeaderValue, ORIGIN,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Body, Incoming};
@@ -12,10 +14,11 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{debug, warn};
 
-use crate::config::RuntimeConfig;
+use crate::config::{RuntimeConfig, WsTicketMintConfig};
 use crate::metrics::Metrics;
+use crate::ticket_store::{MintCredential, WsTicketStore, extract_ticket_from_json};
 use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade, redact_uri};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -25,6 +28,7 @@ pub async fn handle_request(
     peer_addr: SocketAddr,
     config: Arc<RuntimeConfig>,
     metrics: Arc<Metrics>,
+    ticket_store: Option<Arc<WsTicketStore>>,
     shutdown: watch::Receiver<bool>,
     drain_guard: mpsc::Sender<()>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
@@ -53,13 +57,14 @@ pub async fn handle_request(
             peer_addr,
             config,
             metrics,
+            ticket_store,
             shutdown,
             drain_guard,
         )
         .await);
     }
 
-    Ok(proxy_http_streaming(req, peer_addr, &config, &metrics, shutdown).await)
+    Ok(proxy_http_streaming(req, peer_addr, &config, &metrics, ticket_store, shutdown).await)
 }
 
 async fn handle_readyz(
@@ -118,6 +123,7 @@ async fn proxy_http_streaming(
     peer_addr: SocketAddr,
     config: &RuntimeConfig,
     metrics: &Metrics,
+    ticket_store: Option<Arc<WsTicketStore>>,
     shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
@@ -132,6 +138,20 @@ async fn proxy_http_streaming(
         .unwrap_or("/");
     if let Ok(new_uri) = path_and_query.parse() {
         parts.uri = new_uri;
+    }
+
+    // Opt-in WebSocket ticket mint interception: when configured and the POST request carries
+    // a reusable Bearer/Cookie credential (never DPoP), proxy the request, capture the minted
+    // ticket from the 2xx JSON response, and store the association in memory without logging
+    // any credential or ticket values.
+    if parts.method == Method::POST
+        && let (Some(mint_cfg), Some(store)) = (&config.ws_ticket_mint, ticket_store.as_ref())
+        && mint_cfg.matches_path(parts.uri.path())
+        && MintCredential::has_capturable_credential(&parts.headers)
+        && should_buffer_idempotent_body(&parts.headers, &body, mint_cfg.max_response_bytes)
+    {
+        return proxy_ws_ticket_mint_http(parts, body, config, mint_cfg, store, metrics, shutdown)
+            .await;
     }
 
     // Idempotent methods (GET, HEAD, OPTIONS) can safely retry when a dying upstream accepts TCP
@@ -174,6 +194,263 @@ async fn proxy_http_streaming(
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
+            )
+        }
+    }
+}
+
+/// Error returned when attempting to re-mint a fresh WebSocket ticket on upstream.
+#[derive(Debug)]
+pub enum RemintError {
+    /// Upstream TCP socket is not reachable yet (normal during a pod handover gap).
+    Connect(String),
+    /// Upstream explicitly rejected the mint request (for example 401/403/404) or returned an
+    /// unusable payload; retrying the same credentials will not recover.
+    NonRetryable(String),
+    /// Transient transport, timeout, or 5xx handover failure after connecting.
+    Retryable(String),
+}
+
+impl std::fmt::Display for RemintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(msg) | Self::NonRetryable(msg) | Self::Retryable(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Calls the configured upstream mint endpoint once using the stored session credential to obtain
+/// a fresh short-lived WebSocket ticket. Never logs credentials or ticket values.
+pub async fn remint_ws_ticket_once(
+    config: &RuntimeConfig,
+    mint_cfg: &WsTicketMintConfig,
+    credential: &MintCredential,
+) -> Result<String, RemintError> {
+    let addr = config.upstream.socket_addr_string();
+    let stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|err| RemintError::Connect(format!("tcp connect to {addr} failed: {err}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|err| RemintError::Retryable(format!("http1 handshake failed: {err}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut req_builder = Request::builder()
+        .method(Method::POST)
+        .uri(credential.mint_uri.as_str())
+        .header(http::header::ACCEPT_ENCODING, "identity")
+        .header(http::header::CONNECTION, "close");
+
+    if let Some(ref host) = credential.host {
+        req_builder = req_builder.header(HOST, host.clone());
+    } else if let Ok(host_val) = HeaderValue::from_str(&config.upstream.authority) {
+        req_builder = req_builder.header(HOST, host_val);
+    }
+    if let Some(ref xfh) = credential.x_forwarded_host {
+        req_builder = req_builder.header("x-forwarded-host", xfh.clone());
+    }
+    if let Some(ref xff) = credential.x_forwarded_for {
+        req_builder = req_builder.header("x-forwarded-for", xff.clone());
+    }
+    if let Some(ref origin) = credential.origin {
+        req_builder = req_builder.header(ORIGIN, origin.clone());
+    }
+    if let Some(ref ct) = credential.content_type {
+        req_builder = req_builder.header(CONTENT_TYPE, ct.clone());
+    }
+    if let Some(ref auth) = credential.authorization {
+        req_builder = req_builder.header(AUTHORIZATION, auth.clone());
+    }
+    if let Some(ref cookie) = credential.cookie {
+        req_builder = req_builder.header(COOKIE, cookie.clone());
+    }
+
+    let req = req_builder
+        .body(Full::new(credential.request_body.clone()))
+        .map_err(|err| RemintError::NonRetryable(format!("failed to build mint request: {err}")))?;
+
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|err| RemintError::Retryable(format!("upstream ticket mint failed: {err}")))?;
+
+    let status = resp.status();
+    if status.is_client_error() {
+        return Err(RemintError::NonRetryable(format!(
+            "upstream ticket mint rejected with HTTP {}",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(RemintError::Retryable(format!(
+            "upstream ticket mint returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+
+    let body = collect_body_bounded(resp.into_body(), mint_cfg.max_response_bytes)
+        .await
+        .map_err(|err| match err {
+            BodyCollectError::TooLarge => RemintError::NonRetryable(
+                "upstream ticket mint response exceeded byte limit".to_string(),
+            ),
+            BodyCollectError::Read(msg) => {
+                RemintError::Retryable(format!("failed reading upstream ticket mint body: {msg}"))
+            }
+        })?;
+
+    extract_ticket_from_json(&body, &mint_cfg.response_field_path).ok_or_else(|| {
+        RemintError::NonRetryable(
+            "upstream ticket mint response missing expected ticket field".into(),
+        )
+    })
+}
+
+async fn proxy_ws_ticket_mint_http(
+    parts: http::request::Parts,
+    body: Incoming,
+    config: &RuntimeConfig,
+    mint_cfg: &WsTicketMintConfig,
+    store: &WsTicketStore,
+    metrics: &Metrics,
+    shutdown: watch::Receiver<bool>,
+) -> Response<ProxyBody> {
+    let redacted_uri = redact_uri(&parts.uri);
+    let body_bytes = match collect_body_bounded(body, mint_cfg.max_response_bytes).await {
+        Ok(bytes) => bytes,
+        Err(BodyCollectError::TooLarge) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                uri = %redacted_uri,
+                max_bytes = mint_cfg.max_response_bytes,
+                "ws-ticket mint HTTP request body exceeded buffer cap"
+            );
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large\n".to_string(),
+            );
+        }
+        Err(BodyCollectError::Read(err)) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, uri = %redacted_uri, "failed reading ws-ticket mint request body");
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "invalid request body\n".to_string(),
+            );
+        }
+    };
+
+    let credential =
+        MintCredential::from_http_request(&parts.uri, &parts.headers, body_bytes.clone());
+
+    let deadline = Instant::now() + config.reconnect_timeout;
+    let mut sender = match connect_http_upstream_buffered(config, deadline, shutdown).await {
+        Ok(sender) => sender,
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream unavailable\n".to_string(),
+            );
+        }
+    };
+
+    let mut req_builder = Request::builder()
+        .method(parts.method.clone())
+        .uri(parts.uri.clone())
+        .version(parts.version);
+    if let Some(headers) = req_builder.headers_mut() {
+        *headers = parts.headers.clone();
+        // Ask upstream for an uncompressed JSON response so ws-relay can inspect the ticket
+        // payload without mutating client semantics.
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
+    let upstream_req = match req_builder.body(Full::new(body_bytes)) {
+        Ok(req) => req,
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, uri = %redacted_uri, "failed to build upstream ws-ticket mint request");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request build error\n".to_string(),
+            );
+        }
+    };
+
+    let resp = match sender.send_request(upstream_req).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream request error\n".to_string(),
+            );
+        }
+    };
+
+    let (mut resp_parts, resp_body) = resp.into_parts();
+    strip_hop_by_hop_headers(&mut resp_parts.headers);
+
+    let Some(cred) = credential else {
+        return Response::from_parts(resp_parts, resp_body.boxed());
+    };
+    if !resp_parts.status.is_success() {
+        return Response::from_parts(resp_parts, resp_body.boxed());
+    }
+
+    // If Content-Length is explicitly larger than our inspection cap, pass through untouched.
+    if let Some(cl) = resp_parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > mint_cfg.max_response_bytes as u64
+    {
+        return Response::from_parts(resp_parts, resp_body.boxed());
+    }
+
+    match collect_body_bounded(resp_body, mint_cfg.max_response_bytes).await {
+        Ok(resp_bytes) => {
+            if let Some(ticket) =
+                extract_ticket_from_json(&resp_bytes, &mint_cfg.response_field_path)
+            {
+                store.insert(ticket, cred);
+                debug!(uri = %redacted_uri, "associated minted ws ticket with caller credential");
+            }
+            resp_parts.headers.remove(http::header::TRANSFER_ENCODING);
+            resp_parts
+                .headers
+                .insert(CONTENT_LENGTH, HeaderValue::from(resp_bytes.len()));
+            Response::from_parts(
+                resp_parts,
+                Full::new(resp_bytes)
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        }
+        Err(BodyCollectError::TooLarge) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(uri = %redacted_uri, "upstream ws-ticket mint response exceeded inspection cap");
+            text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream response too large\n".to_string(),
+            )
+        }
+        Err(BodyCollectError::Read(err)) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, uri = %redacted_uri, "failed reading upstream ws-ticket mint response");
+            text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream response error\n".to_string(),
             )
         }
     }

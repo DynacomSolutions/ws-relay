@@ -89,6 +89,28 @@ spec:
             - name: WS_RELAY_UPSTREAM_READY_PATH
               value: {{ .Values.upstreamReadyPath | quote }}
             {{- end }}
+            {{- if .Values.appPingMatch }}
+            - name: WS_RELAY_APP_PING_MATCH
+              value: {{ .Values.appPingMatch | quote }}
+            {{- end }}
+            {{- if .Values.appPongFrame }}
+            - name: WS_RELAY_APP_PONG_FRAME
+              value: {{ .Values.appPongFrame | quote }}
+            {{- end }}
+            {{- if .Values.wsTicketMintPath }}
+            - name: WS_RELAY_WS_TICKET_MINT_PATH
+              value: {{ join "," .Values.wsTicketMintPath | quote }}
+            - name: WS_RELAY_WS_TICKET_QUERY_PARAM
+              value: {{ .Values.wsTicketQueryParam | quote }}
+            - name: WS_RELAY_WS_TICKET_RESPONSE_FIELD
+              value: {{ .Values.wsTicketResponseField | quote }}
+            - name: WS_RELAY_WS_TICKET_CACHE_MAX_ENTRIES
+              value: {{ int .Values.wsTicketCacheMaxEntries | quote }}
+            - name: WS_RELAY_WS_TICKET_PENDING_TTL_SECS
+              value: {{ int .Values.wsTicketPendingTtlSecs | quote }}
+            - name: WS_RELAY_WS_TICKET_MAX_RESPONSE_BYTES
+              value: {{ int .Values.wsTicketMaxResponseBytes | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080

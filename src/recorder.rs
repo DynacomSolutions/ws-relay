@@ -108,6 +108,123 @@ fn json_scalar_matches(val: &Value, expected: &str) -> bool {
     }
 }
 
+/// Opt-in matcher for application-level heartbeat ping text frames answered during handover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppPingMatcher {
+    Exact(String),
+    ExactOrJson { raw: String, json: Value },
+    Prefix(String),
+    JsonField { path: Vec<String>, expected: String },
+}
+
+impl AppPingMatcher {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("app ping matcher cannot be empty".to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("exact:") {
+            if rest.is_empty() {
+                return Err("app ping exact matcher cannot be empty".to_string());
+            }
+            return Ok(Self::Exact(rest.to_string()));
+        }
+        if let Some(rest) = trimmed.strip_prefix("prefix:") {
+            if rest.is_empty() {
+                return Err("app ping prefix matcher cannot be empty".to_string());
+            }
+            return Ok(Self::Prefix(rest.to_string()));
+        }
+        if let Some(rest) = trimmed.strip_prefix("json:") {
+            let (raw_path, expected) = rest
+                .split_once('=')
+                .ok_or_else(|| format!("json matcher must use 'json:<path>=<value>': '{spec}'"))?;
+            if raw_path.is_empty()
+                || raw_path.starts_with('.')
+                || raw_path.ends_with('.')
+                || raw_path.contains("..")
+            {
+                return Err(format!("json matcher path is malformed: '{spec}'"));
+            }
+            if expected.is_empty() {
+                return Err(format!(
+                    "json matcher expected value cannot be empty: '{spec}'"
+                ));
+            }
+            let path: Vec<String> = raw_path.split('.').map(ToString::to_string).collect();
+            if path.iter().any(|seg| seg.trim().is_empty()) {
+                return Err(format!(
+                    "json matcher path contains empty segment: '{spec}'"
+                ));
+            }
+            return Ok(Self::JsonField {
+                path,
+                expected: expected.to_string(),
+            });
+        }
+        if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(Self::ExactOrJson {
+                raw: trimmed.to_string(),
+                json,
+            });
+        }
+        Ok(Self::Exact(spec.to_string()))
+    }
+
+    pub fn matches(&self, msg: &Message) -> bool {
+        let Message::Text(text) = msg else {
+            return false;
+        };
+        let s = text.as_str();
+        match self {
+            Self::Exact(expected) => s == expected,
+            Self::ExactOrJson { raw, json } => {
+                if s == raw {
+                    return true;
+                }
+                let max_parse_len = raw.len().saturating_mul(4).max(4096);
+                if s.len() > max_parse_len {
+                    return false;
+                }
+                serde_json::from_str::<Value>(s).ok().as_ref() == Some(json)
+            }
+            Self::Prefix(prefix) => s.starts_with(prefix.as_str()),
+            Self::JsonField { path, expected } => {
+                if s.len() > 65_536 {
+                    return false;
+                }
+                let Ok(root) = serde_json::from_str::<Value>(s) else {
+                    return false;
+                };
+                if !root.is_object() {
+                    return false;
+                }
+                let Some(val) = lookup_json_path(&root, path) else {
+                    return false;
+                };
+                json_scalar_matches(val, expected)
+            }
+        }
+    }
+}
+
+/// Configured hold-window application Ping/Pong responder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPingPongConfig {
+    pub matcher: AppPingMatcher,
+    pub pong_frame: String,
+}
+
+impl AppPingPongConfig {
+    pub fn match_pong(&self, msg: &Message) -> Option<Message> {
+        if self.matcher.matches(msg) {
+            Some(Message::Text(self.pong_frame.clone().into()))
+        } else {
+            None
+        }
+    }
+}
+
 /// Outcome of observing a client frame in the recorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObserveOutcome {
@@ -596,5 +713,34 @@ mod tests {
         // Frame larger than max_bytes is dropped immediately.
         assert_eq!(buf.push(Message::Text("01234567890".into())), 1);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn app_ping_matcher_supports_exact_json_prefix_and_json_field() {
+        let json_literal = AppPingMatcher::parse(r#"{"_tag":"Ping"}"#).unwrap();
+        assert!(json_literal.matches(&Message::Text(r#"{"_tag":"Ping"}"#.into())));
+        assert!(json_literal.matches(&Message::Text(r#"{ "_tag": "Ping" }"#.into())));
+        assert!(!json_literal.matches(&Message::Text(r#"{"_tag":"Ping","id":"1"}"#.into())));
+        assert!(!json_literal.matches(&Message::Text(r#"{"_tag":"Pong"}"#.into())));
+        assert!(!json_literal.matches(&Message::Binary(br#"{"_tag":"Ping"}"#.to_vec().into())));
+
+        let json_field = AppPingMatcher::parse("json:_tag=Ping").unwrap();
+        assert!(json_field.matches(&Message::Text(r#"{"_tag":"Ping"}"#.into())));
+        assert!(json_field.matches(&Message::Text(r#"{"_tag":"Ping","seq":42}"#.into())));
+        assert!(!json_field.matches(&Message::Text(r#"{"_tag":"Pong"}"#.into())));
+
+        let exact = AppPingMatcher::parse("exact:PING").unwrap();
+        assert!(exact.matches(&Message::Text("PING".into())));
+        assert!(!exact.matches(&Message::Text("PING!".into())));
+
+        let prefix = AppPingMatcher::parse("prefix:PING").unwrap();
+        assert!(prefix.matches(&Message::Text("PING 123".into())));
+        assert!(!prefix.matches(&Message::Text("PONG".into())));
+
+        assert!(AppPingMatcher::parse("").is_err());
+        assert!(AppPingMatcher::parse("exact:").is_err());
+        assert!(AppPingMatcher::parse("prefix:").is_err());
+        assert!(AppPingMatcher::parse("json:_tag=").is_err());
+        assert!(AppPingMatcher::parse("json:=Ping").is_err());
     }
 }
