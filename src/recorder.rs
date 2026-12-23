@@ -96,7 +96,11 @@ impl FrameMatcher {
             Self::EffectStream(tag) => envelope.is_some_and(|env| {
                 env.kind.as_deref() == Some("Request")
                     && env.tag.as_deref() == Some(tag.as_str())
-                    && env.id.as_deref().is_some_and(|id| !id.is_empty())
+                    && env
+                        .id
+                        .as_ref()
+                        .and_then(ScalarId::as_string_id)
+                        .is_some_and(|id| !id.is_empty())
             }),
             Self::Prefix(prefix) => match msg {
                 Message::Text(text) => text.starts_with(prefix.as_str()),
@@ -659,7 +663,8 @@ impl FrameRecorder {
         {
             let key = if self.key_path.is_some() {
                 envelope
-                    .and_then(|env| env.id.as_deref())
+                    .and_then(|env| env.id.as_ref())
+                    .map(ScalarId::as_str)
                     .filter(|id| !id.is_empty())
                     .map(ToString::to_string)
             } else {
@@ -683,7 +688,8 @@ impl FrameRecorder {
         {
             let key = if self.key_path.is_some() {
                 envelope
-                    .and_then(|env| env.id.as_deref())
+                    .and_then(|env| env.id.as_ref())
+                    .map(ScalarId::as_str)
                     .filter(|id| !id.is_empty())
                     .map(ToString::to_string)
             } else {
@@ -992,8 +998,8 @@ struct RpcEnvelope {
         deserialize_with = "deserialize_optional_string"
     )]
     kind: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
-    id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_scalar_id")]
+    id: Option<ScalarId>,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     tag: Option<String>,
     #[serde(
@@ -1044,6 +1050,91 @@ struct ChunkUpdate {
 enum UpstreamRpcAction {
     Exit(String),
     Chunk { id: String, sequence: u64 },
+}
+
+enum ScalarId {
+    Str(String),
+    Other(String),
+}
+
+impl ScalarId {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Str(s) | Self::Other(s) => s.as_str(),
+        }
+    }
+
+    fn as_string_id(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+fn deserialize_optional_scalar_id<'de, D>(deserializer: D) -> Result<Option<ScalarId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalScalarIdVisitor;
+
+    impl<'de> Visitor<'de> for OptionalScalarIdVisitor {
+        type Value = Option<ScalarId>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(ScalarId::Str(v.to_owned())))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(ScalarId::Str(v)))
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(ScalarId::Other(v.to_string())))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(ScalarId::Other(v.to_string())))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(ScalarId::Other(v.to_string())))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(ScalarId::Other(v.to_string())))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptionalScalarIdVisitor)
 }
 
 fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -1467,7 +1558,10 @@ impl<'a> InFlightEventCollector<'a> {
     fn visit_envelope(&mut self, env: RpcEnvelope) -> Result<(), InFlightLimitExceeded> {
         match env.kind.as_deref() {
             Some("Request") => {
-                let Some(id) = env.id.filter(|id| !id.is_empty()) else {
+                let Some(id) = env.id.and_then(|id| match id {
+                    ScalarId::Str(s) if !s.is_empty() => Some(s),
+                    _ => None,
+                }) else {
                     return Ok(());
                 };
                 if !self.recorder.effect_streams && env.tag.as_deref().is_none_or(str::is_empty) {
@@ -2004,5 +2098,32 @@ mod tests {
             Err(InFlightLimitExceeded::Count { limit: 2 })
         );
         assert_eq!(limited.in_flight_request_count(), 0);
+    }
+
+    #[test]
+    fn prefix_matcher_with_id_key_preserves_scalar_ids() {
+        let rec = FrameMatcher::parse(r#"prefix:{"type":"subscribe""#).unwrap();
+        let unrec = FrameMatcher::parse(r#"prefix:{"type":"unsubscribe""#).unwrap();
+        let mut recorder = FrameRecorder::new(vec![rec], vec![unrec], Some("id"), 16, 4096);
+        assert!(recorder.uses_only_rpc_envelope());
+
+        let sub_str = Message::Text(r#"{"type":"subscribe","id":"1"}"#.into());
+        let sub_num = Message::Text(r#"{"type":"subscribe","id":2}"#.into());
+        let sub_bool = Message::Text(r#"{"type":"subscribe","id":true}"#.into());
+
+        assert_eq!(recorder.observe(&sub_str), ObserveOutcome::Recorded);
+        assert_eq!(recorder.observe(&sub_num), ObserveOutcome::Recorded);
+        assert_eq!(recorder.observe(&sub_bool), ObserveOutcome::Recorded);
+        assert_eq!(recorder.entries.len(), 3);
+        assert_eq!(
+            recorder.replay_frames(),
+            vec![sub_str.clone(), sub_num.clone(), sub_bool.clone()]
+        );
+
+        let unsub_num = Message::Text(r#"{"type":"unsubscribe","id":2}"#.into());
+        let unsub_bool = Message::Text(r#"{"type":"unsubscribe","id":true}"#.into());
+        assert_eq!(recorder.observe(&unsub_num), ObserveOutcome::Unrecorded);
+        assert_eq!(recorder.observe(&unsub_bool), ObserveOutcome::Unrecorded);
+        assert_eq!(recorder.replay_frames(), vec![sub_str]);
     }
 }
