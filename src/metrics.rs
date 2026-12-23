@@ -9,6 +9,7 @@ pub struct Metrics {
     pub upstream_reconnects_total: AtomicU64,
     pub seamless_handovers_total: AtomicU64,
     pub failed_handovers_total: AtomicU64,
+    pub orphaned_requests_total: AtomicU64,
     pub buffered_drops_total: AtomicU64,
     pub hold_app_pongs_total: AtomicU64,
     pub hold_cache_hits_total: AtomicU64,
@@ -75,6 +76,17 @@ impl Metrics {
             out,
             "ws_relay_failed_handovers_total {}",
             self.failed_handovers_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_orphaned_requests_total Total in-flight RPC requests orphaned by an upstream disconnect during handover."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_orphaned_requests_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_orphaned_requests_total {}",
+            self.orphaned_requests_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

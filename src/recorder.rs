@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Generic frame matcher supporting prefix and JSON field equality rules.
@@ -251,6 +251,7 @@ pub struct FrameRecorder {
     max_recorded_bytes: usize,
     total_recorded_bytes: usize,
     entries: Vec<RecordedEntry>,
+    in_flight_requests: BTreeSet<String>,
 }
 
 impl FrameRecorder {
@@ -286,6 +287,70 @@ impl FrameRecorder {
             max_recorded_bytes,
             total_recorded_bytes: 0,
             entries: Vec::new(),
+            in_flight_requests: BTreeSet::new(),
+        }
+    }
+
+    /// Records non-subscription Effect RPC `Request` IDs after the frame has been accepted by
+    /// the upstream socket so any in-flight request without a matching `Exit` can be detected on
+    /// handover.
+    pub fn track_sent_request(&mut self, msg: &Message) {
+        let ids = extract_effect_rpc_request_ids(msg, self.effect_streams);
+        for id in ids {
+            if self.effect_streams
+                && self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.key.as_deref() == Some(id.as_str()))
+            {
+                continue;
+            }
+            self.in_flight_requests.insert(id);
+        }
+    }
+
+    pub fn in_flight_request_count(&self) -> usize {
+        self.in_flight_requests.len()
+    }
+
+    /// Drains and returns all in-flight non-subscription RPC request IDs that have not received an
+    /// `Exit` frame before an upstream disconnect.
+    pub fn take_orphaned_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.in_flight_requests)
+            .into_iter()
+            .collect()
+    }
+
+    fn clear_in_flight_interrupts_in_msg(&mut self, msg: &Message) {
+        if self.in_flight_requests.is_empty() {
+            return;
+        }
+        let Message::Text(text) = msg else {
+            return;
+        };
+        if !text.contains("\"_tag\"") || !text.contains("\"Interrupt\"") {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            self.clear_in_flight_interrupts(&value);
+        }
+    }
+
+    fn clear_in_flight_interrupts(&mut self, value: &Value) {
+        match value {
+            Value::Array(batch) => {
+                for item in batch {
+                    self.clear_in_flight_interrupts(item);
+                }
+            }
+            Value::Object(_) => {
+                if value.get("_tag").and_then(Value::as_str) == Some("Interrupt")
+                    && let Some(id) = value.get("requestId").and_then(Value::as_str)
+                {
+                    self.in_flight_requests.remove(id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -306,12 +371,16 @@ impl FrameRecorder {
 
     /// Called for server frames on the same connection as the recorded requests.
     pub fn observe_upstream(&mut self, msg: &Message) {
-        if !self.effect_streams || self.entries.is_empty() || msg.len() > self.max_recorded_bytes {
+        if (!self.effect_streams || self.entries.is_empty()) && self.in_flight_requests.is_empty() {
             return;
         }
-        if let Message::Text(text) = msg
-            && let Ok(frame) = serde_json::from_str::<Value>(text)
-        {
+        let Message::Text(text) = msg else {
+            return;
+        };
+        if !text.contains("\"_tag\"") {
+            return;
+        }
+        if let Ok(frame) = serde_json::from_str::<Value>(text) {
             match frame {
                 Value::Array(batch) => {
                     for part in &batch {
@@ -324,7 +393,16 @@ impl FrameRecorder {
     }
 
     fn observe_rpc(&mut self, frame: &Value) {
-        if self.forget_rpc(frame, "Exit") || frame["_tag"] != "Chunk" {
+        if frame.get("_tag").and_then(Value::as_str) == Some("Exit") {
+            if let Some(id) = frame.get("requestId").and_then(Value::as_str) {
+                self.in_flight_requests.remove(id);
+                if self.effect_streams {
+                    self.retain_entries(|entry| entry.key.as_deref() != Some(id));
+                }
+            }
+            return;
+        }
+        if !self.effect_streams || self.entries.is_empty() || frame["_tag"] != "Chunk" {
             return;
         }
         let Some(id) = frame["requestId"].as_str() else {
@@ -373,10 +451,11 @@ impl FrameRecorder {
     }
 
     pub fn observe(&mut self, msg: &Message) -> ObserveOutcome {
-        if self.record_matchers.is_empty() && self.unrecord_matchers.is_empty() {
+        if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
             return ObserveOutcome::Ignored;
         }
-        if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
+        if self.record_matchers.is_empty() && self.unrecord_matchers.is_empty() {
+            self.clear_in_flight_interrupts_in_msg(msg);
             return ObserveOutcome::Ignored;
         }
 
@@ -384,6 +463,7 @@ impl FrameRecorder {
         // Reject oversized frames before JSON parsing so a huge frame cannot cause
         // unbounded parser allocations or memory spikes.
         if self.max_recorded_bytes == 0 || size > self.max_recorded_bytes {
+            self.clear_in_flight_interrupts_in_msg(msg);
             return ObserveOutcome::Ignored;
         }
 
@@ -404,6 +484,12 @@ impl FrameRecorder {
         } else {
             None
         };
+
+        if let Some(frame) = parsed_json.as_ref() {
+            self.clear_in_flight_interrupts(frame);
+        } else {
+            self.clear_in_flight_interrupts_in_msg(msg);
+        }
 
         if self.effect_streams
             && parsed_json
@@ -442,6 +528,7 @@ impl FrameRecorder {
                 return ObserveOutcome::Ignored;
             }
             if let Some(ref k) = key {
+                self.in_flight_requests.remove(k);
                 self.retain_entries(|entry| entry.key.as_deref() != Some(k.as_str()));
             } else {
                 self.retain_entries(|entry| entry.message != *msg);
@@ -562,6 +649,53 @@ impl FrameBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
+    }
+}
+
+fn extract_effect_rpc_request_ids(msg: &Message, effect_streams: bool) -> Vec<String> {
+    let Message::Text(text) = msg else {
+        return Vec::new();
+    };
+    if !text.contains("\"_tag\"") || !text.contains("\"Request\"") {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_effect_rpc_request_ids(&value, effect_streams, &mut out);
+    out
+}
+
+fn collect_effect_rpc_request_ids(value: &Value, effect_streams: bool, out: &mut Vec<String>) {
+    match value {
+        Value::Array(batch) => {
+            for item in batch {
+                collect_effect_rpc_request_ids(item, effect_streams, out);
+            }
+        }
+        Value::Object(_) => {
+            if value.get("_tag").and_then(Value::as_str) != Some("Request") {
+                return;
+            }
+            let Some(id) = value
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                return;
+            };
+            if !effect_streams
+                && value
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                return;
+            }
+            out.push(id.to_string());
+        }
+        _ => {}
     }
 }
 
@@ -742,5 +876,71 @@ mod tests {
         assert!(AppPingMatcher::parse("prefix:").is_err());
         assert!(AppPingMatcher::parse("json:_tag=").is_err());
         assert!(AppPingMatcher::parse("json:=Ping").is_err());
+    }
+
+    #[test]
+    fn effect_rpc_in_flight_request_tracking_clears_on_exit_and_interrupt() {
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:orchestration.subscribeThread").unwrap()],
+            vec![],
+            None,
+            16,
+            4096,
+        );
+
+        let sub = Message::Text(
+            r#"{"_tag":"Request","id":"sub-1","tag":"orchestration.subscribeThread","payload":{},"headers":[]}"#
+                .into(),
+        );
+        let cmd_done = Message::Text(
+            r#"{"_tag":"Request","id":"cmd-1","tag":"orchestration.dispatchCommand","payload":{},"headers":[]}"#
+                .into(),
+        );
+        let cmd_interrupted = Message::Text(
+            r#"{"_tag":"Request","id":"cmd-2","tag":"orchestration.launchThread","payload":{},"headers":[]}"#
+                .into(),
+        );
+        let cmd_orphaned = Message::Text(
+            r#"{"_tag":"Request","id":"cmd-3","tag":"orchestration.dispatchCommand","payload":{},"headers":[]}"#
+                .into(),
+        );
+
+        // Recorded subscriptions are replayable and never tracked as in-flight non-subscriptions.
+        assert_eq!(recorder.observe(&sub), ObserveOutcome::Recorded);
+        recorder.track_sent_request(&sub);
+        assert_eq!(recorder.in_flight_request_count(), 0);
+
+        for cmd in [&cmd_done, &cmd_interrupted, &cmd_orphaned] {
+            assert_eq!(recorder.observe(cmd), ObserveOutcome::Ignored);
+            recorder.track_sent_request(cmd);
+        }
+        assert_eq!(recorder.in_flight_request_count(), 3);
+
+        // Upstream Exit clears cmd-1 (also works inside array batch).
+        recorder.observe_upstream(&Message::Text(
+            r#"[{"_tag":"Exit","requestId":"cmd-1","exit":{"_tag":"Success","value":null}}]"#
+                .into(),
+        ));
+        assert_eq!(recorder.in_flight_request_count(), 2);
+
+        // Client Interrupt clears cmd-2 from in-flight tracking, while returning Ignored so the
+        // Interrupt still forwards/buffers to upstream.
+        let interrupt_cmd2 = Message::Text(r#"{"_tag":"Interrupt","requestId":"cmd-2"}"#.into());
+        assert_eq!(recorder.observe(&interrupt_cmd2), ObserveOutcome::Ignored);
+        assert_eq!(recorder.in_flight_request_count(), 1);
+
+        // Handover detects only cmd-3 as orphaned.
+        assert_eq!(recorder.take_orphaned_requests(), vec!["cmd-3".to_string()]);
+        assert_eq!(recorder.in_flight_request_count(), 0);
+
+        // Non-effect-stream mode still tracks explicit Effect RPC Requests with `tag`.
+        let mut generic = FrameRecorder::new(vec![], vec![], None, 16, 4096);
+        assert_eq!(generic.observe(&cmd_orphaned), ObserveOutcome::Ignored);
+        generic.track_sent_request(&cmd_orphaned);
+        assert_eq!(generic.in_flight_request_count(), 1);
+        generic.observe_upstream(&Message::Text(
+            r#"{"_tag":"Exit","requestId":"cmd-3","exit":{"_tag":"Success","value":null}}"#.into(),
+        ));
+        assert_eq!(generic.in_flight_request_count(), 0);
     }
 }

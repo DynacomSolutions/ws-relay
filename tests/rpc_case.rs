@@ -78,11 +78,13 @@ async fn interrupted_and_completed_streams_never_replay() {
         client.send(text(frame.clone())).await.unwrap();
         assert_eq!(backend.next().await.unwrap().unwrap(), text(frame));
     }
-    let exit = text(
-        serde_json::json!({"_tag":"Exit","requestId":"8","exit":{"_tag":"Success","value":null}}),
-    );
-    backend.send(exit.clone()).await.unwrap();
-    assert_eq!(client.next().await.unwrap().unwrap(), exit);
+    for done_id in ["8", "9", "10", "11"] {
+        let exit = text(
+            serde_json::json!({"_tag":"Exit","requestId":done_id,"exit":{"_tag":"Success","value":null}}),
+        );
+        backend.send(exit.clone()).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap(), exit);
+    }
     for n in 0..4 {
         backend.close(None).await.unwrap();
         let marker = req(&format!("marker-{n}"), "orchestration.dispatchCommand");
@@ -133,6 +135,18 @@ async fn interrupted_and_completed_streams_never_replay() {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(replayed, expected);
+        let marker_exit = text(
+            serde_json::json!({"_tag":"Exit","requestId":format!("marker-{n}"),"exit":{"_tag":"Success","value":null}}),
+        );
+        backend.send(marker_exit.clone()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(wait, client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            marker_exit
+        );
     }
     client.close(None).await.unwrap();
     done.send(true).unwrap();
@@ -220,4 +234,254 @@ fn thread_replay_starts_after_the_last_delivered_event_for_that_id() {
         serde_json::json!([{"_tag":"Exit","requestId":"other"}]),
     ));
     assert_eq!(recorder.replay_frames(), vec![replay[0].clone()]);
+}
+
+async fn get_metrics_text(addr: std::net::SocketAddr) -> String {
+    use http::{Method, Request, header::HOST};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/metrics")
+        .header(HOST, addr.to_string())
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8_lossy(&body).to_string()
+}
+
+#[tokio::test]
+async fn orphaned_inflight_rpc_request_closes_client_with_1012_and_increments_metric() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--record-match",
+        "effect-stream:orchestration.subscribeThread",
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (done, rx) = watch::channel(false);
+    let task = tokio::spawn(serve(cfg, front, rx));
+
+    let (client, backend) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+        async { tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await }
+    );
+    let (mut client, _) = client.unwrap();
+    let mut backend = backend.unwrap();
+
+    let req = |id: &str, tag: &str| {
+        Message::Text(
+            serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":{},"headers":[]})
+                .to_string()
+                .into(),
+        )
+    };
+
+    // Active subscription (replayable), completed cmd-1, interrupted cmd-2, and two orphaned cmds.
+    for msg in [
+        req("sub-1", "orchestration.subscribeThread"),
+        req("cmd-1", "orchestration.dispatchCommand"),
+        req("cmd-2", "orchestration.launchThread"),
+        req("cmd-3", "orchestration.dispatchCommand"),
+        req("cmd-4", "orchestration.dispatchCommand"),
+    ] {
+        client.send(msg.clone()).await.unwrap();
+        assert_eq!(backend.next().await.unwrap().unwrap(), msg);
+    }
+
+    // Complete cmd-1 via Exit, cancel cmd-2 via Interrupt. Leave cmd-3 and cmd-4 in flight.
+    let exit_cmd1 = Message::Text(
+        serde_json::json!({"_tag":"Exit","requestId":"cmd-1","exit":{"_tag":"Success","value":null}})
+            .to_string()
+            .into(),
+    );
+    backend.send(exit_cmd1.clone()).await.unwrap();
+    assert_eq!(client.next().await.unwrap().unwrap(), exit_cmd1);
+
+    let interrupt_cmd2 = Message::Text(
+        serde_json::json!({"_tag":"Interrupt","requestId":"cmd-2"})
+            .to_string()
+            .into(),
+    );
+    client.send(interrupt_cmd2.clone()).await.unwrap();
+    assert_eq!(backend.next().await.unwrap().unwrap(), interrupt_cmd2);
+
+    // Upstream restarts (1012) while cmd-3 and cmd-4 are still in flight.
+    backend
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "pod restarting".into(),
+        })))
+        .await
+        .unwrap();
+
+    let close = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .expect("client must receive 1012 close instead of hanging");
+    assert!(
+        matches!(
+            close,
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Restart,
+                ..
+            }))))
+        ),
+        "expected Close(1012) when in-flight requests are orphaned, got: {close:?}"
+    );
+
+    let metrics = get_metrics_text(front_addr).await;
+    assert!(
+        metrics.contains("ws_relay_orphaned_requests_total 2"),
+        "expected ws_relay_orphaned_requests_total 2:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("ws_relay_seamless_handovers_total 0"),
+        "orphaned handover must not count as seamless:\n{metrics}"
+    );
+
+    done.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gap_buffered_rpc_request_is_not_orphaned_and_hands_over_seamlessly() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--record-match",
+        "effect-stream:orchestration.subscribeThread",
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (done, rx) = watch::channel(false);
+    let task = tokio::spawn(serve(cfg, front, rx));
+
+    let (client, backend) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+        async { tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await }
+    );
+    let (mut client, _) = client.unwrap();
+    let mut backend = backend.unwrap();
+
+    let sub = Message::Text(
+        serde_json::json!({"_tag":"Request","id":"sub-1","tag":"orchestration.subscribeThread","payload":{},"headers":[]})
+            .to_string()
+            .into(),
+    );
+    let cmd_during_gap = Message::Text(
+        serde_json::json!({"_tag":"Request","id":"cmd-gap","tag":"orchestration.dispatchCommand","payload":{},"headers":[]})
+            .to_string()
+            .into(),
+    );
+    client.send(sub.clone()).await.unwrap();
+    assert_eq!(backend.next().await.unwrap().unwrap(), sub);
+
+    // Close upstream with 1012 while no non-subscription RPC is in flight.
+    backend
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "rolling restart".into(),
+        })))
+        .await
+        .unwrap();
+
+    // Accept TCP for new upstream, hold handshake briefly while client sends cmd-gap.
+    let (sock2, _) = tokio::time::timeout(Duration::from_secs(2), back_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    client.send(cmd_during_gap.clone()).await.unwrap();
+    client
+        .send(Message::Ping(Bytes::from_static(b"sync")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Pong(_)
+    ));
+
+    let mut backend2 = tokio_tungstenite::accept_async(sock2).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), backend2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        sub
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), backend2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        cmd_during_gap
+    );
+
+    let metrics = get_metrics_text(front_addr).await;
+    assert!(
+        metrics.contains("ws_relay_orphaned_requests_total 0"),
+        "expected ws_relay_orphaned_requests_total 0:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("ws_relay_seamless_handovers_total 1"),
+        "expected ws_relay_seamless_handovers_total 1:\n{metrics}"
+    );
+
+    let _ = client.close(None).await;
+    done.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

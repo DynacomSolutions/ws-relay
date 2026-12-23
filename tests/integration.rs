@@ -156,10 +156,15 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 256,
         max_buffer_bytes: 1_048_576,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 20,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -378,10 +383,15 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -540,10 +550,15 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -690,10 +705,15 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -777,10 +797,15 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -979,10 +1004,15 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -1050,10 +1080,15 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 30_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -1150,10 +1185,15 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 16,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -1259,10 +1299,15 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -1403,10 +1448,15 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -1680,10 +1730,15 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -1972,10 +2027,15 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 30_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -2136,10 +2196,15 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_ws_message_bytes: 4_194_304,
+        max_ws_frame_bytes: 1_048_576,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
+        ws_connect_timeout_ms: 5_000,
+        reconnect_stable_ms: 5_000,
+        handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
         health_path: "/healthz".to_string(),
@@ -2259,4 +2324,527 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
     let _ = tokio::time::timeout(Duration::from_secs(2), handle_b).await;
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn f02_oversized_ws_frame_and_fragmented_message_closed_with_1009() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let (upstream_stop_tx, mut upstream_stop_rx) = watch::channel(false);
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = upstream_stop_rx.changed() => {
+                    if *upstream_stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = upstream_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                        while let Some(Ok(msg)) = ws.next().await {
+                            match msg {
+                                Message::Text(t) if t == "send-oversized-upstream" => {
+                                    let _ = ws.send(Message::Text("U".repeat(1500).into())).await;
+                                }
+                                Message::Text(t) => {
+                                    let _ = ws.send(Message::Text(format!("ok:{}", t.len()).into())).await;
+                                }
+                                Message::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--max-ws-frame-bytes",
+        "1024",
+        "--max-ws-message-bytes",
+        "2048",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    // 1. Single oversized client frame (> 1024 bytes) closes with 1009.
+    let (mut client1, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    client1
+        .send(Message::Text("a".repeat(512).into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Text("ok:512".into())
+    );
+    let _ = client1.send(Message::Text("x".repeat(1500).into())).await;
+    let close1 = tokio::time::timeout(Duration::from_secs(2), client1.next())
+        .await
+        .expect("close 1009 timeout on oversized single frame");
+    assert!(
+        matches!(
+            close1,
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Size,
+                ..
+            }))))
+        ),
+        "expected Close(1009) for oversized single frame, got: {close1:?}"
+    );
+
+    // 2. Fragmented client message (3 x 800 = 2400 bytes > 2048 message cap) closes with 1009.
+    let (mut client2, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    let _ = client2
+        .send(Message::Frame(Frame::message(
+            vec![b'a'; 800],
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await;
+    let _ = client2
+        .send(Message::Frame(Frame::message(
+            vec![b'b'; 800],
+            OpCode::Data(Data::Continue),
+            false,
+        )))
+        .await;
+    let _ = client2
+        .send(Message::Frame(Frame::message(
+            vec![b'c'; 800],
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await;
+    let close2 = tokio::time::timeout(Duration::from_secs(2), client2.next())
+        .await
+        .expect("close 1009 timeout on oversized fragmented message");
+    assert!(
+        matches!(
+            close2,
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Size,
+                ..
+            }))))
+        ),
+        "expected Close(1009) for oversized fragmented message, got: {close2:?}"
+    );
+
+    // 3. Oversized upstream frame closes downstream with 1009 without reconnecting.
+    let (mut client3, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    client3
+        .send(Message::Text("send-oversized-upstream".into()))
+        .await
+        .unwrap();
+    let close3 = tokio::time::timeout(Duration::from_secs(2), client3.next())
+        .await
+        .expect("close 1009 timeout on oversized upstream frame");
+    assert!(
+        matches!(
+            close3,
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Size,
+                ..
+            }))))
+        ),
+        "expected Close(1009) for oversized upstream frame, got: {close3:?}"
+    );
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_upstream_reconnects_total 0"),
+        "oversized upstream message must not trigger handover reconnects:\n{metrics_body}"
+    );
+
+    let _ = upstream_stop_tx.send(true);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+}
+
+#[tokio::test]
+async fn f03_deliberate_upstream_close_codes_forwarded_without_reconnect() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_task = tokio::spawn(async move {
+        for (code, reason) in [
+            (CloseCode::Library(4001), "kicked"),
+            (CloseCode::Normal, "session ended"),
+        ] {
+            let (stream, _) = upstream_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })))
+                .await;
+            let _ = ws.flush().await;
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--reconnect-initial-ms",
+        "10",
+        "--reconnect-timeout-ms",
+        "2000",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    for (expected_code, expected_reason) in [
+        (CloseCode::Library(4001), "kicked"),
+        (CloseCode::Normal, "session ended"),
+    ] {
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .expect("expected forwarded close frame");
+        match frame {
+            Some(Ok(Message::Close(Some(cf)))) => {
+                assert_eq!(cf.code, expected_code);
+                assert_eq!(cf.reason.as_str(), expected_reason);
+            }
+            other => {
+                panic!("expected Close({expected_code:?}, {expected_reason:?}), got: {other:?}")
+            }
+        }
+    }
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_upstream_reconnects_total 0"),
+        "deliberate close codes must not trigger reconnects:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("ws_relay_seamless_handovers_total 0"),
+        "deliberate close codes must not count as seamless handovers:\n{metrics_body}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+}
+
+#[tokio::test]
+async fn f03_rapid_1012_reconnect_storm_throttled_by_persistent_backoff() {
+    use clap::Parser;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_bg = Arc::clone(&accept_count);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    // Upstream immediately sends Close(1012) on every accepted WebSocket to simulate a crash-looping pod.
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = upstream_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    accept_count_bg.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                            let _ = ws
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Restart,
+                                    reason: "restarting".into(),
+                                })))
+                                .await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--reconnect-initial-ms",
+        "40",
+        "--reconnect-max-ms",
+        "200",
+        "--reconnect-stable-ms",
+        "5000",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+
+    // Let the storm run for 500ms: without persistent backoff this caused thousands of dials;
+    // with 40 -> 80 -> 160 -> 200ms backoff, total dials (including initial + first immediate retry)
+    // must remain tightly bounded (around 4-6, strictly <= 8).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let total_accepts = accept_count.load(Ordering::Relaxed);
+    assert!(
+        (3..=8).contains(&total_accepts),
+        "expected persistent backoff to throttle 1012 storm to 3..=8 accepts in 500ms, got {total_accepts}"
+    );
+
+    let _ = client.close(None).await;
+    let _ = stop_tx.send(true);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+}
+
+#[tokio::test]
+async fn f04_stalled_upstream_handover_honors_connect_and_reconnect_timeouts() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserve.local_addr().unwrap();
+    drop(reserve);
+
+    let (rx_a_tx, mut rx_a_rx) = mpsc::unbounded_channel();
+    let upstream_a = MockWsUpstream::start(upstream_addr, "A", rx_a_tx).await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--ws-connect-timeout-ms",
+        "150",
+        "--reconnect-initial-ms",
+        "25",
+        "--reconnect-max-ms",
+        "50",
+        "--reconnect-timeout-ms",
+        "550",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    client.send(Message::Text("hello".into())).await.unwrap();
+    assert_eq!(
+        client.next().await.unwrap().unwrap(),
+        Message::Text("A:hello".into())
+    );
+    let _ = rx_a_rx.recv().await;
+
+    // Stop healthy upstream A and immediately start a blackholed listener that accepts TCP
+    // connections but never answers the WebSocket handshake.
+    upstream_a.stop().await;
+    let stalled_listener = TcpListener::bind(upstream_addr).await.unwrap();
+    let (stop_stall_tx, mut stop_stall_rx) = watch::channel(false);
+    let stall_task = tokio::spawn(async move {
+        let mut held_sockets = Vec::new();
+        loop {
+            tokio::select! {
+                _ = stop_stall_rx.changed() => {
+                    if *stop_stall_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = stalled_listener.accept() => {
+                    if let Ok((sock, _)) = accepted {
+                        held_sockets.push(sock);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let started = tokio::time::Instant::now();
+    let close = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .expect("stalled upstream handover must time out instead of hanging forever");
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(
+            close,
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Error,
+                ..
+            }))))
+        ),
+        "expected Close(1011, reconnect timeout), got: {close:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1500),
+        "expected handover timeout near 550ms, elapsed={elapsed:?}"
+    );
+
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_failed_handovers_total 1"),
+        "expected failed_handovers_total 1:\n{metrics_body}"
+    );
+    let reconnects: u64 = metrics_body
+        .lines()
+        .find_map(|l| l.strip_prefix("ws_relay_upstream_reconnects_total "))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        reconnects >= 2,
+        "expected per-attempt ws-connect-timeout-ms to abort stalled attempts and retry (>=2), got {reconnects}"
+    );
+
+    let _ = stop_stall_tx.send(true);
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), stall_task).await;
+}
+
+#[tokio::test]
+async fn f04_sigterm_cancels_stalled_initial_upstream_connect_immediately() {
+    use clap::Parser;
+
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = stalled_listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
+    let (stop_stall_tx, mut stop_stall_rx) = watch::channel(false);
+
+    let stall_task = tokio::spawn(async move {
+        let mut accepted_tx = Some(accepted_tx);
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = stop_stall_rx.changed() => {
+                    if *stop_stall_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = stalled_listener.accept() => {
+                    if let Ok((sock, _)) = accepted {
+                        held.push(sock);
+                        if let Some(tx) = accepted_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--ws-connect-timeout-ms",
+        "10000",
+        "--reconnect-timeout-ms",
+        "30000",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let client_task = tokio::spawn(async move {
+        tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws")).await
+    });
+
+    // Wait until the relay has connected TCP to the stalled upstream and is stuck awaiting the handshake.
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("relay should dial stalled upstream")
+        .unwrap();
+
+    // Signal SIGTERM/shutdown and verify both client upgrade and relay drain finish immediately.
+    let started = tokio::time::Instant::now();
+    shutdown_tx.send(true).unwrap();
+
+    let client_res = tokio::time::timeout(Duration::from_secs(2), client_task)
+        .await
+        .expect("client connect must abort promptly on shutdown")
+        .unwrap();
+    assert!(
+        client_res.is_err(),
+        "stalled initial connect should fail on shutdown"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .expect("relay task must drain promptly on shutdown")
+        .unwrap()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+
+    let _ = stop_stall_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stall_task).await;
 }

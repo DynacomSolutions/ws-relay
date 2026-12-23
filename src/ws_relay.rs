@@ -17,11 +17,12 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::CapacityError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{WebSocketStream, client_async};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use tracing::{debug, info, warn};
 
 use crate::config::{RuntimeConfig, WsTicketMintConfig};
@@ -357,9 +358,13 @@ pub async fn handle_websocket_upgrade(
         let _drain = drain_guard;
         match on_upgrade.await {
             Ok(upgraded) => {
-                let downstream_ws =
-                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                        .await;
+                let ws_config = config.websocket_config();
+                let downstream_ws = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(ws_config),
+                )
+                .await;
                 run_relay_session(downstream_ws, upstream_ws, spec, config, metrics, shutdown)
                     .await;
             }
@@ -447,6 +452,62 @@ fn is_non_retryable_ws_handshake_error(err: &str) -> bool {
     err.contains("HTTP error: 4")
 }
 
+fn is_message_too_long(err: &tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tungstenite::Error::Capacity(CapacityError::MessageTooLong { .. })
+    )
+}
+
+fn should_handover_on_close(frame: Option<&CloseFrame>, handover_codes: &[u16]) -> bool {
+    match frame {
+        None => true,
+        Some(cf) => handover_codes.contains(&u16::from(cf.code)),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReconnectBackoff {
+    initial: Duration,
+    max: Duration,
+    stable_after: Duration,
+    current_delay: Duration,
+    needs_pre_dial_sleep: bool,
+}
+
+impl ReconnectBackoff {
+    fn new(initial: Duration, max: Duration, stable_after: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            stable_after,
+            current_delay: initial,
+            needs_pre_dial_sleep: false,
+        }
+    }
+
+    fn on_disconnect(&mut self, uptime: Duration) {
+        if uptime >= self.stable_after {
+            self.current_delay = self.initial;
+            self.needs_pre_dial_sleep = false;
+        }
+    }
+
+    fn should_sleep_before_first_attempt(&self) -> bool {
+        self.needs_pre_dial_sleep
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let wait = self.current_delay;
+        self.current_delay = self.current_delay.saturating_mul(2).min(self.max);
+        wait
+    }
+
+    fn on_reconnected(&mut self) {
+        self.needs_pre_dial_sleep = true;
+    }
+}
+
 async fn connect_initial_upstream(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
@@ -459,15 +520,38 @@ async fn connect_initial_upstream(
         if *shutdown.borrow() {
             return Err("relay shutting down".to_string());
         }
-        let last_err = match connect_upstream_once(spec).await {
-            Ok(pair) => return Ok(pair),
-            Err(err) => {
-                if is_non_retryable_ws_handshake_error(&err) {
-                    return Err(err);
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("initial upstream websocket connect timed out".to_string());
+        }
+        let attempt_timeout = deadline
+            .saturating_duration_since(now)
+            .min(config.ws_connect_timeout);
+
+        let connect_fut = connect_upstream_once(spec, config, attempt_timeout);
+        tokio::pin!(connect_fut);
+
+        let last_err = loop {
+            tokio::select! {
+                res = &mut connect_fut => {
+                    match res {
+                        Ok(pair) => return Ok(pair),
+                        Err(err) => {
+                            if is_non_retryable_ws_handshake_error(&err) {
+                                return Err(err);
+                            }
+                            break err;
+                        }
+                    }
                 }
-                err
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return Err("relay shutting down".to_string());
+                    }
+                }
             }
         };
+
         let now = Instant::now();
         if now >= deadline {
             return Err(last_err);
@@ -518,23 +602,45 @@ async fn connect_upstream_once_with_uri(
     socket_addr: &str,
     ws_uri: &str,
     forwarded_headers: &[(HeaderName, HeaderValue)],
+    config: &RuntimeConfig,
+    timeout: Duration,
 ) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
-    let stream = TcpStream::connect(socket_addr)
-        .await
-        .map_err(|err| format!("tcp connect to {socket_addr} failed: {err}"))?;
-    let _ = stream.set_nodelay(true);
+    if timeout.is_zero() {
+        return Err(format!(
+            "upstream websocket connect to {socket_addr} timed out"
+        ));
+    }
 
     let request = build_upstream_ws_request_for_uri(ws_uri, forwarded_headers)?;
+    let ws_config = config.websocket_config();
 
-    client_async(request, stream)
-        .await
-        .map_err(|err| format!("upstream ws handshake failed: {err}"))
+    tokio::time::timeout(timeout, async move {
+        let stream = TcpStream::connect(socket_addr)
+            .await
+            .map_err(|err| format!("tcp connect to {socket_addr} failed: {err}"))?;
+        let _ = stream.set_nodelay(true);
+
+        client_async_with_config(request, stream, Some(ws_config))
+            .await
+            .map_err(|err| format!("upstream ws handshake failed: {err}"))
+    })
+    .await
+    .map_err(|_| format!("upstream websocket connect to {socket_addr} timed out"))?
 }
 
 async fn connect_upstream_once(
     spec: &UpstreamConnectSpec,
+    config: &RuntimeConfig,
+    timeout: Duration,
 ) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
-    connect_upstream_once_with_uri(&spec.socket_addr, &spec.ws_uri, &spec.forwarded_headers).await
+    connect_upstream_once_with_uri(
+        &spec.socket_addr,
+        &spec.ws_uri,
+        &spec.forwarded_headers,
+        config,
+        timeout,
+    )
+    .await
 }
 
 enum UpstreamConnectError {
@@ -546,10 +652,10 @@ async fn connect_for_reconnect(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     metrics: &Metrics,
-    remaining: Duration,
+    attempt_deadline: Instant,
 ) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), UpstreamConnectError> {
     if let (Some(lease), Some(mint_cfg)) = (&spec.ticket_lease, &config.ws_ticket_mint) {
-        let mint_timeout = remaining.min(Duration::from_secs(5));
+        let mint_timeout = attempt_deadline.saturating_duration_since(Instant::now());
         if mint_timeout.is_zero() {
             return Err(UpstreamConnectError::Retryable(
                 "reconnect timeout elapsed before ticket re-mint".to_string(),
@@ -595,10 +701,13 @@ async fn connect_for_reconnect(
         };
 
         let fresh_uri = replace_query_param(&spec.ws_uri, &mint_cfg.query_param, &fresh_ticket);
+        let ws_timeout = attempt_deadline.saturating_duration_since(Instant::now());
         return connect_upstream_once_with_uri(
             &spec.socket_addr,
             &fresh_uri,
             &spec.forwarded_headers,
+            config,
+            ws_timeout,
         )
         .await
         .map_err(|err| {
@@ -610,13 +719,16 @@ async fn connect_for_reconnect(
         });
     }
 
-    connect_upstream_once(spec).await.map_err(|err| {
-        if is_non_retryable_ws_handshake_error(&err) {
-            UpstreamConnectError::NonRetryable(err)
-        } else {
-            UpstreamConnectError::Retryable(err)
-        }
-    })
+    let ws_timeout = attempt_deadline.saturating_duration_since(Instant::now());
+    connect_upstream_once(spec, config, ws_timeout)
+        .await
+        .map_err(|err| {
+            if is_non_retryable_ws_handshake_error(&err) {
+                UpstreamConnectError::NonRetryable(err)
+            } else {
+                UpstreamConnectError::Retryable(err)
+            }
+        })
 }
 
 enum ReconnectOutcome {
@@ -641,6 +753,12 @@ async fn run_relay_session(
         config.max_recorded_bytes,
     );
     let mut buffer = FrameBuffer::new(config.max_buffer_frames, config.max_buffer_bytes);
+    let mut backoff = ReconnectBackoff::new(
+        config.reconnect_initial,
+        config.reconnect_max,
+        config.reconnect_stable,
+    );
+    let mut connected_at = Instant::now();
 
     loop {
         let needs_reconnect = loop {
@@ -688,6 +806,20 @@ async fn run_relay_session(
                                 }
                                 break true;
                             }
+                            if outcome == ObserveOutcome::Ignored {
+                                recorder.track_sent_request(&msg);
+                            }
+                        }
+                        Some(Err(err)) if is_message_too_long(&err) => {
+                            warn!(error = %err, "downstream websocket message exceeded size limit; closing with 1009");
+                            let _ = downstream
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Size,
+                                    reason: "message too big".into(),
+                                })))
+                                .await;
+                            let _ = upstream.close(None).await;
+                            return;
                         }
                         None | Some(Err(_)) => {
                             let _ = upstream.close(None).await;
@@ -711,12 +843,33 @@ async fn run_relay_session(
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
-                            info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket; holding downstream open");
-                            break true;
+                            if should_handover_on_close(frame.as_ref(), &config.handover_close_codes) {
+                                info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket with restart/transient code; holding downstream open");
+                                break true;
+                            }
+                            info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket with deliberate close code; forwarding to downstream");
+                            let _ = downstream.send(Message::Close(frame)).await;
+                            return;
                         }
                         None => {
                             info!(upstream = %spec.redacted_uri(), "upstream websocket EOF; holding downstream open");
                             break true;
+                        }
+                        Some(Err(err)) if is_message_too_long(&err) => {
+                            warn!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket message exceeded size limit; closing downstream with 1009");
+                            let _ = upstream
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Size,
+                                    reason: "message too big".into(),
+                                })))
+                                .await;
+                            let _ = downstream
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Size,
+                                    reason: "upstream message too big".into(),
+                                })))
+                                .await;
+                            return;
                         }
                         Some(Err(err)) => {
                             info!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket error; holding downstream open");
@@ -731,6 +884,12 @@ async fn run_relay_session(
             return;
         }
 
+        if close_if_orphaned_requests(&mut downstream, &mut recorder, &metrics, &spec).await {
+            return;
+        }
+
+        backoff.on_disconnect(connected_at.elapsed());
+
         match reconnect_upstream(
             &mut downstream,
             &spec,
@@ -738,12 +897,14 @@ async fn run_relay_session(
             &metrics,
             &mut recorder,
             &mut buffer,
+            &mut backoff,
             &mut shutdown,
         )
         .await
         {
             ReconnectOutcome::Reconnected(new_upstream) => {
                 upstream = *new_upstream;
+                connected_at = Instant::now();
             }
             ReconnectOutcome::DownstreamClosed => {
                 return;
@@ -752,6 +913,69 @@ async fn run_relay_session(
     }
 }
 
+async fn close_if_orphaned_requests(
+    downstream: &mut DownstreamWs,
+    recorder: &mut FrameRecorder,
+    metrics: &Metrics,
+    spec: &UpstreamConnectSpec,
+) -> bool {
+    let orphaned = recorder.take_orphaned_requests();
+    if orphaned.is_empty() {
+        return false;
+    }
+    metrics
+        .orphaned_requests_total
+        .fetch_add(orphaned.len() as u64, Ordering::Relaxed);
+    warn!(
+        orphaned_count = orphaned.len(),
+        orphaned_ids = ?orphaned,
+        upstream = %spec.redacted_uri(),
+        "upstream disconnected with orphaned in-flight RPC requests; closing downstream with 1012"
+    );
+    let _ = downstream
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "upstream handover orphaned in-flight requests".into(),
+        })))
+        .await;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sleep_during_handover(
+    wait: Duration,
+    downstream: &mut DownstreamWs,
+    config: &RuntimeConfig,
+    recorder: &mut FrameRecorder,
+    buffer: &mut FrameBuffer,
+    metrics: &Metrics,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let sleep_fut = tokio::time::sleep(wait);
+    tokio::pin!(sleep_fut);
+
+    loop {
+        tokio::select! {
+            _ = &mut sleep_fut => return true,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    let _ = downstream.send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: "relay shutting down".into(),
+                    }))).await;
+                    return false;
+                }
+            }
+            down_item = downstream.next() => {
+                if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn reconnect_upstream(
     downstream: &mut DownstreamWs,
     spec: &UpstreamConnectSpec,
@@ -759,18 +983,34 @@ async fn reconnect_upstream(
     metrics: &Metrics,
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
+    backoff: &mut ReconnectBackoff,
     shutdown: &mut watch::Receiver<bool>,
 ) -> ReconnectOutcome {
     let deadline = Instant::now() + config.reconnect_timeout;
-    let mut backoff = config.reconnect_initial;
+
+    if backoff.should_sleep_before_first_attempt() {
+        let now = Instant::now();
+        if now < deadline {
+            let wait = backoff.next_delay().min(deadline - now);
+            if !sleep_during_handover(
+                wait, downstream, config, recorder, buffer, metrics, shutdown,
+            )
+            .await
+            {
+                return ReconnectOutcome::DownstreamClosed;
+            }
+        }
+    }
 
     while Instant::now() < deadline {
         metrics
             .upstream_reconnects_total
             .fetch_add(1, Ordering::Relaxed);
 
-        let attempt_remaining = deadline.saturating_duration_since(Instant::now());
-        let connect_fut = connect_for_reconnect(spec, config, metrics, attempt_remaining);
+        let now = Instant::now();
+        let attempt_remaining = deadline.saturating_duration_since(now);
+        let attempt_deadline = now + attempt_remaining.min(config.ws_connect_timeout);
+        let connect_fut = connect_for_reconnect(spec, config, metrics, attempt_deadline);
         tokio::pin!(connect_fut);
 
         let connect_result = loop {
@@ -795,17 +1035,50 @@ async fn reconnect_upstream(
 
         match connect_result {
             Some(Ok((mut new_upstream, _))) => {
-                if replay_and_flush(&mut new_upstream, recorder, buffer)
-                    .await
-                    .is_ok()
-                {
-                    metrics
-                        .seamless_handovers_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    info!(upstream = %spec.redacted_uri(), "upstream websocket handover succeeded");
-                    return ReconnectOutcome::Reconnected(Box::new(new_upstream));
+                let replay_result = {
+                    let replay_fut = tokio::time::timeout_at(
+                        attempt_deadline,
+                        replay_and_flush(&mut new_upstream, recorder, buffer),
+                    );
+                    tokio::pin!(replay_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut replay_fut => break res,
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    let _ = downstream.send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Away,
+                                        reason: "relay shutting down".into(),
+                                    }))).await;
+                                    return ReconnectOutcome::DownstreamClosed;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                match replay_result {
+                    Ok(Ok(())) => {
+                        backoff.on_reconnected();
+                        metrics
+                            .seamless_handovers_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        info!(upstream = %spec.redacted_uri(), "upstream websocket handover succeeded");
+                        return ReconnectOutcome::Reconnected(Box::new(new_upstream));
+                    }
+                    Ok(Err(err)) => {
+                        debug!(error = %err, upstream = %spec.redacted_uri(), "replay or flush failed on fresh upstream; retrying");
+                        if close_if_orphaned_requests(downstream, recorder, metrics, spec).await {
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
+                    }
+                    Err(_) => {
+                        debug!(upstream = %spec.redacted_uri(), "replay or flush timed out on fresh upstream; retrying");
+                        if close_if_orphaned_requests(downstream, recorder, metrics, spec).await {
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
+                    }
                 }
-                debug!(upstream = %spec.redacted_uri(), "replay or flush failed on fresh upstream; retrying");
             }
             Some(Err(UpstreamConnectError::NonRetryable(err))) => {
                 // Explicit 4xx rejection from the new upstream (e.g. 401 expired wsTicket /
@@ -834,30 +1107,13 @@ async fn reconnect_upstream(
         if now >= deadline {
             break;
         }
-        let wait = backoff.min(deadline - now);
-        backoff = (backoff * 2).min(config.reconnect_max);
-
-        let sleep_fut = tokio::time::sleep(wait);
-        tokio::pin!(sleep_fut);
-
-        loop {
-            tokio::select! {
-                _ = &mut sleep_fut => break,
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        let _ = downstream.send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Away,
-                            reason: "relay shutting down".into(),
-                        }))).await;
-                        return ReconnectOutcome::DownstreamClosed;
-                    }
-                }
-                down_item = downstream.next() => {
-                    if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
-                        return ReconnectOutcome::DownstreamClosed;
-                    }
-                }
-            }
+        let wait = backoff.next_delay().min(deadline - now);
+        if !sleep_during_handover(
+            wait, downstream, config, recorder, buffer, metrics, shutdown,
+        )
+        .await
+        {
+            return ReconnectOutcome::DownstreamClosed;
         }
     }
 
@@ -904,13 +1160,23 @@ async fn handle_downstream_during_handover(
             }
             true
         }
+        Some(Err(err)) if is_message_too_long(&err) => {
+            warn!(error = %err, "downstream websocket message exceeded size limit during handover; closing with 1009");
+            let _ = downstream
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Size,
+                    reason: "message too big".into(),
+                })))
+                .await;
+            false
+        }
         None | Some(Err(_)) => false,
     }
 }
 
 async fn replay_and_flush(
     upstream: &mut UpstreamWs,
-    recorder: &FrameRecorder,
+    recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
 ) -> Result<(), tungstenite::Error> {
     for frame in recorder.replay_frames() {
@@ -921,6 +1187,7 @@ async fn replay_and_flush(
             buffer.push_front(frame);
             return Err(err);
         }
+        recorder.track_sent_request(&frame);
     }
     Ok(())
 }
@@ -1303,5 +1570,93 @@ mod tests {
         assert!(!rel_redacted.contains("secret-ticket"));
         assert!(!rel_redacted.contains("secret-proof"));
         assert!(!rel_redacted.contains("bareflag"));
+    }
+
+    #[test]
+    fn handover_close_code_classification_separates_restart_from_deliberate_closes() {
+        let defaults = [1001u16, 1006, 1012, 1013];
+
+        // Empty close frame (no status code) triggers handover.
+        assert!(should_handover_on_close(None, &defaults));
+
+        // Restart/transient codes trigger handover.
+        for code in [
+            CloseCode::Away,
+            CloseCode::Abnormal,
+            CloseCode::Restart,
+            CloseCode::Again,
+        ] {
+            let cf = CloseFrame {
+                code,
+                reason: "restart".into(),
+            };
+            assert!(
+                should_handover_on_close(Some(&cf), &defaults),
+                "expected code {code:?} to trigger handover"
+            );
+        }
+
+        // Deliberate close codes must forward to downstream instead of reconnecting.
+        for code in [
+            CloseCode::Normal,
+            CloseCode::Protocol,
+            CloseCode::Policy,
+            CloseCode::Size,
+            CloseCode::Error,
+            CloseCode::Library(4001),
+            CloseCode::Library(4403),
+        ] {
+            let cf = CloseFrame {
+                code,
+                reason: "deliberate".into(),
+            };
+            assert!(
+                !should_handover_on_close(Some(&cf), &defaults),
+                "expected code {code:?} to forward without reconnect"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_persists_across_rapid_handovers_and_resets_after_stable_uptime() {
+        let mut backoff = ReconnectBackoff::new(
+            Duration::from_millis(25),
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+
+        // Initial disconnect dials immediately without pre-dial sleep.
+        backoff.on_disconnect(Duration::from_millis(10));
+        assert!(!backoff.should_sleep_before_first_attempt());
+        backoff.on_reconnected();
+
+        // Immediate rapid disconnect (< stable_after) requires pre-dial sleep with exponential growth.
+        backoff.on_disconnect(Duration::from_millis(5));
+        assert!(backoff.should_sleep_before_first_attempt());
+        assert_eq!(backoff.next_delay(), Duration::from_millis(25));
+        backoff.on_reconnected();
+
+        backoff.on_disconnect(Duration::from_millis(5));
+        assert!(backoff.should_sleep_before_first_attempt());
+        assert_eq!(backoff.next_delay(), Duration::from_millis(50));
+        backoff.on_reconnected();
+
+        backoff.on_disconnect(Duration::from_millis(5));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        backoff.on_reconnected();
+
+        backoff.on_disconnect(Duration::from_millis(5));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        backoff.on_reconnected();
+
+        // Capped at max.
+        backoff.on_disconnect(Duration::from_millis(5));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        backoff.on_reconnected();
+
+        // Once the new upstream stays healthy for >= stable_after, backoff resets cleanly.
+        backoff.on_disconnect(Duration::from_secs(5));
+        assert!(!backoff.should_sleep_before_first_attempt());
+        assert_eq!(backoff.next_delay(), Duration::from_millis(25));
     }
 }

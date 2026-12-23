@@ -8,7 +8,7 @@ When a backend pod restarts during a deployment, open WebSocket connections usua
 
 Key features:
 
-- **Zero-drop WebSocket handover:** Keeps the downstream WebSocket open when the upstream closes, buffers client frames in a bounded queue, reconnects with exponential backoff, replays recorded subscribe frames, and flushes buffered frames.
+- **Zero-drop WebSocket handover (at-most-once for RPC commands):** Keeps the downstream WebSocket open on restart/transient upstream closes (`1001`, `1006`, `1012`, `1013`, or empty close/EOF), forwards deliberate close codes (such as `1000`, `1008`, `4xxx`) to downstream, buffers client frames in a bounded queue, reconnects with persistent exponential backoff, replays recorded subscribe frames, and flushes buffered frames. Non-subscription Effect RPC requests already sent to a dying upstream have at-most-once delivery semantics: if any are still in flight without an `Exit` at handover, `ws-relay` increments `ws_relay_orphaned_requests_total` and closes downstream with `1012` so the client can fail or retry them instead of hanging.
 - **Generic subscribe recorder:** Supports prefix and JSON field matchers (`--record-match`, `--unrecord-match`, `--record-key-field`) with no application-specific logic.
 - **Streaming HTTP and SSE pass-through:** Proxies HTTP/1.1 and Server-Sent Events without buffering responses, with connect-failure retries for idempotent methods.
 - **Production endpoints:** Exposes `/healthz`, `/readyz` (real upstream reachability check), and Prometheus `/metrics`.
@@ -42,9 +42,14 @@ Every CLI flag also accepts an environment variable:
 | `--max-recorded-frames` | `WS_RELAY_MAX_RECORDED_FRAMES` | `256` | Maximum recorded subscribe frames per WebSocket |
 | `--max-buffer-frames` | `WS_RELAY_MAX_BUFFER_FRAMES` | `256` | Maximum client frames buffered during handover |
 | `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover (1 MiB) |
+| `--max-ws-message-bytes` | `WS_RELAY_MAX_WS_MESSAGE_BYTES` | `4194304` | Maximum WebSocket message size in bytes on downstream and upstream sockets (4 MiB; closes with `1009` on overflow) |
+| `--max-ws-frame-bytes` | `WS_RELAY_MAX_WS_FRAME_BYTES` | `1048576` | Maximum single WebSocket frame payload size in bytes on downstream and upstream sockets (1 MiB; closes with `1009` on overflow) |
 | `--reconnect-initial-ms` | `WS_RELAY_RECONNECT_INITIAL_MS` | `25` | Initial reconnect backoff in milliseconds |
 | `--reconnect-max-ms` | `WS_RELAY_RECONNECT_MAX_MS` | `500` | Maximum reconnect backoff in milliseconds |
 | `--reconnect-timeout-ms` | `WS_RELAY_RECONNECT_TIMEOUT_MS` | `30000` | Maximum time to reconnect before closing downstream |
+| `--ws-connect-timeout-ms` | `WS_RELAY_WS_CONNECT_TIMEOUT_MS` | `5000` | Per-attempt timeout in milliseconds for upstream WebSocket TCP connect, handshake, and replay |
+| `--reconnect-stable-ms` | `WS_RELAY_RECONNECT_STABLE_MS` | `5000` | Minimum time in milliseconds a reconnected upstream must stay healthy before reconnect backoff resets |
+| `--handover-close-codes` | `WS_RELAY_HANDOVER_CLOSE_CODES` | `1001,1006,1012,1013` | Comma-separated upstream WebSocket close codes that trigger handover instead of forwarding to downstream |
 | `--http-retry-attempts` | `WS_RELAY_HTTP_RETRY_ATTEMPTS` | `3` | Connect retry attempts for idempotent HTTP methods |
 | `--http-retry-delay-ms` | `WS_RELAY_HTTP_RETRY_DELAY_MS` | `50` | Initial retry delay for idempotent HTTP connect retries |
 | `--health-path` | `WS_RELAY_HEALTH_PATH` | `/healthz` | Liveness probe path |
@@ -82,6 +87,7 @@ When `--record-key-field` is set, an unsubscribe frame clears only recorded fram
 - `ws_relay_upstream_reconnects_total`
 - `ws_relay_seamless_handovers_total`
 - `ws_relay_failed_handovers_total`
+- `ws_relay_orphaned_requests_total`
 - `ws_relay_buffered_drops_total`
 - `ws_relay_hold_app_pongs_total`
 - `ws_relay_ws_ticket_remints_total`
