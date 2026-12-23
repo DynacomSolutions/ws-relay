@@ -17,6 +17,7 @@ jobs:
   select:
     name: Select affected checks
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       helm: ${{ steps.filter.outputs.helm }}
@@ -52,7 +53,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              deploy/chart/*|.github/workflows/ci.yml)
+              deploy/chart/*|src/config.rs|.github/workflows/ci.yml)
                 HELM=true
                 ;;
             esac
@@ -66,6 +67,7 @@ jobs:
     needs: select
     if: needs.select.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -90,11 +92,17 @@ jobs:
     needs: select
     if: needs.select.outputs.helm == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Helm
         uses: azure/setup-helm@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Lint chart
         run: helm lint deploy/chart
@@ -102,11 +110,95 @@ jobs:
       - name: Render chart
         run: helm template ws-relay deploy/chart >/dev/null
 
+      - name: Build ws-relay binary
+        run: cargo build --locked --bin ws-relay
+
+      - name: Verify rendered chart env starts ws-relay
+        run: |
+          python3 - <<'PY'
+          import signal
+          import subprocess
+          import time
+          import urllib.error
+          import urllib.request
+          import yaml
+
+          def verify_chart(extra_args):
+              cmd = [
+                  "helm",
+                  "template",
+                  "--show-only",
+                  "templates/deployment.yaml",
+                  "ws-relay",
+                  "deploy/chart",
+                  *extra_args,
+              ]
+              rendered = subprocess.check_output(cmd, text=True)
+              doc = yaml.safe_load(rendered)
+              containers = doc["spec"]["template"]["spec"]["containers"]
+              container = next(c for c in containers if c["name"] == "ws-relay")
+              env = {}
+              for entry in container["env"]:
+                  name = entry["name"]
+                  val = entry["value"]
+                  if not isinstance(val, str):
+                      raise AssertionError(f"{name} rendered as non-string: {val!r}")
+                  env[name] = val
+
+              health_path = env.get("WS_RELAY_HEALTH_PATH", "/healthz")
+              url = f"http://127.0.0.1:8080{health_path}"
+
+              proc = subprocess.Popen(
+                  ["./target/debug/ws-relay"],
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              try:
+                  deadline = time.monotonic() + 10.0
+                  ready = False
+                  while time.monotonic() < deadline:
+                      if proc.poll() is not None:
+                          out, err = proc.communicate()
+                          raise AssertionError(
+                              f"ws-relay exited early with code {proc.returncode}\n"
+                              f"stdout:\n{out}\nstderr:\n{err}"
+                          )
+                      try:
+                          with urllib.request.urlopen(url, timeout=1) as resp:
+                              if resp.status == 200:
+                                  ready = True
+                                  break
+                      except (urllib.error.URLError, OSError):
+                          time.sleep(0.1)
+
+                  if not ready:
+                      raise AssertionError(f"ws-relay did not become healthy at {url} within 10s")
+
+                  proc.send_signal(signal.SIGTERM)
+                  out, err = proc.communicate(timeout=10)
+                  if proc.returncode != 0:
+                      raise AssertionError(
+                          f"ws-relay exited with {proc.returncode} on SIGTERM\n"
+                          f"stdout:\n{out}\nstderr:\n{err}"
+                      )
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait(timeout=5)
+
+          verify_chart([])
+          verify_chart(["--set", "wsTicketMintPath[0]=/api/auth/ws-ticket"])
+          print("Helm rendered env startup verification passed.")
+          PY
+
   gate:
     name: CI gate
     needs: [select, rust, helm]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Verify required jobs
         run: |
