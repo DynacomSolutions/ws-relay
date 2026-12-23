@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::recorder::{AppPingMatcher, AppPingPongConfig, FrameMatcher};
 
@@ -65,6 +66,30 @@ pub struct Config {
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_BYTES", default_value_t = 1_048_576)]
     pub max_buffer_bytes: usize,
 
+    /// Maximum WebSocket message size in bytes enforced on both downstream and upstream sockets.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_WS_MESSAGE_BYTES",
+        default_value_t = 4_194_304
+    )]
+    pub max_ws_message_bytes: usize,
+
+    /// Maximum single WebSocket frame size in bytes enforced on both downstream and upstream sockets.
+    #[arg(long, env = "WS_RELAY_MAX_WS_FRAME_BYTES", default_value_t = 4_194_304)]
+    pub max_ws_frame_bytes: usize,
+
+    /// Maximum number of in-flight non-subscription RPC requests tracked per WebSocket connection.
+    #[arg(long, env = "WS_RELAY_MAX_INFLIGHT_REQUESTS", default_value_t = 1024)]
+    pub max_inflight_requests: usize,
+
+    /// Maximum total bytes of in-flight non-subscription RPC request IDs tracked per WebSocket connection.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_INFLIGHT_REQUEST_BYTES",
+        default_value_t = 262_144
+    )]
+    pub max_inflight_request_bytes: usize,
+
     /// Maximum bytes buffered for idempotent HTTP request retries.
     /// Larger idempotent requests bypass buffering and stream directly to upstream.
     #[arg(
@@ -125,6 +150,23 @@ pub struct Config {
     /// Total time in milliseconds allowed to reconnect upstream before closing downstream.
     #[arg(long, env = "WS_RELAY_RECONNECT_TIMEOUT_MS", default_value_t = 30_000)]
     pub reconnect_timeout_ms: u64,
+
+    /// Per-attempt timeout in milliseconds for upstream WebSocket TCP connect, handshake, and replay.
+    #[arg(long, env = "WS_RELAY_WS_CONNECT_TIMEOUT_MS", default_value_t = 5_000)]
+    pub ws_connect_timeout_ms: u64,
+
+    /// Minimum time in milliseconds a reconnected upstream must stay healthy before reconnect backoff resets.
+    #[arg(long, env = "WS_RELAY_RECONNECT_STABLE_MS", default_value_t = 5_000)]
+    pub reconnect_stable_ms: u64,
+
+    /// Upstream WebSocket close codes that trigger zero-drop handover instead of forwarding to downstream.
+    #[arg(
+        long = "handover-close-codes",
+        env = "WS_RELAY_HANDOVER_CLOSE_CODES",
+        value_delimiter = ',',
+        default_values_t = [1001, 1006, 1012, 1013]
+    )]
+    pub handover_close_codes: Vec<u16>,
 
     /// Connect retry attempts for idempotent HTTP requests.
     #[arg(long, env = "WS_RELAY_HTTP_RETRY_ATTEMPTS", default_value_t = 3)]
@@ -349,6 +391,10 @@ pub struct RuntimeConfig {
     pub max_recorded_bytes: usize,
     pub max_buffer_frames: usize,
     pub max_buffer_bytes: usize,
+    pub max_ws_message_bytes: usize,
+    pub max_ws_frame_bytes: usize,
+    pub max_inflight_requests: usize,
+    pub max_inflight_request_bytes: usize,
     pub max_http_retry_body_bytes: usize,
     pub max_total_http_retry_body_bytes: usize,
     pub max_connections: usize,
@@ -359,6 +405,9 @@ pub struct RuntimeConfig {
     pub reconnect_initial: Duration,
     pub reconnect_max: Duration,
     pub reconnect_timeout: Duration,
+    pub ws_connect_timeout: Duration,
+    pub reconnect_stable: Duration,
+    pub handover_close_codes: Vec<u16>,
     pub http_retry_attempts: usize,
     pub http_retry_delay: Duration,
     pub health_path: String,
@@ -375,6 +424,14 @@ impl RuntimeConfig {
         self.app_ping_pong
             .as_ref()
             .and_then(|cfg| cfg.match_pong(msg))
+    }
+
+    pub fn websocket_config(&self) -> WebSocketConfig {
+        WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(16 * 1024)
+            .max_message_size(Some(self.max_ws_message_bytes))
+            .max_frame_size(Some(self.max_ws_frame_bytes))
     }
 
     pub fn from_config(cfg: &Config) -> Result<Self, String> {
@@ -526,6 +583,28 @@ impl RuntimeConfig {
                 "--http-max-buf-bytes must be at least {MIN_HTTP_MAX_BUF_BYTES}"
             ));
         }
+        if cfg.max_ws_message_bytes == 0 {
+            return Err("--max-ws-message-bytes must be greater than 0".into());
+        }
+        if cfg.max_ws_frame_bytes == 0 {
+            return Err("--max-ws-frame-bytes must be greater than 0".into());
+        }
+        if cfg.max_ws_frame_bytes > cfg.max_ws_message_bytes {
+            return Err("--max-ws-frame-bytes cannot exceed --max-ws-message-bytes".into());
+        }
+        if cfg.max_inflight_requests == 0 {
+            return Err("--max-inflight-requests must be greater than 0".into());
+        }
+        if cfg.max_inflight_request_bytes == 0 {
+            return Err("--max-inflight-request-bytes must be greater than 0".into());
+        }
+        for &code in &cfg.handover_close_codes {
+            if code < 1000 {
+                return Err(format!(
+                    "--handover-close-codes contains invalid WebSocket close code: {code}"
+                ));
+            }
+        }
 
         Ok(Self {
             upstream,
@@ -536,6 +615,10 @@ impl RuntimeConfig {
             max_recorded_bytes: cfg.max_recorded_bytes,
             max_buffer_frames: cfg.max_buffer_frames,
             max_buffer_bytes: cfg.max_buffer_bytes,
+            max_ws_message_bytes: cfg.max_ws_message_bytes,
+            max_ws_frame_bytes: cfg.max_ws_frame_bytes,
+            max_inflight_requests: cfg.max_inflight_requests,
+            max_inflight_request_bytes: cfg.max_inflight_request_bytes,
             max_http_retry_body_bytes: cfg.max_http_retry_body_bytes,
             max_total_http_retry_body_bytes: cfg.max_total_http_retry_body_bytes,
             max_connections: cfg.max_connections,
@@ -548,6 +631,9 @@ impl RuntimeConfig {
                 cfg.reconnect_max_ms.max(cfg.reconnect_initial_ms.max(1)),
             ),
             reconnect_timeout: Duration::from_millis(cfg.reconnect_timeout_ms.max(1)),
+            ws_connect_timeout: Duration::from_millis(cfg.ws_connect_timeout_ms.max(1)),
+            reconnect_stable: Duration::from_millis(cfg.reconnect_stable_ms),
+            handover_close_codes: cfg.handover_close_codes.clone(),
             http_retry_attempts: cfg.http_retry_attempts.max(1),
             http_retry_delay: Duration::from_millis(cfg.http_retry_delay_ms.max(1)),
             health_path: cfg.health_path.clone(),
@@ -783,5 +869,73 @@ mod tests {
         assert_eq!(custom.http_body_read_timeout, Duration::from_millis(3000));
         assert_eq!(custom.max_total_http_retry_body_bytes, 524_288);
         assert_eq!(custom.shutdown_drain_timeout, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn ws_limits_timeouts_and_handover_close_codes_config_validation() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        let defaults = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
+        assert_eq!(defaults.max_ws_message_bytes, 4_194_304);
+        assert_eq!(defaults.max_ws_frame_bytes, 4_194_304);
+        assert_eq!(defaults.max_inflight_requests, 1024);
+        assert_eq!(defaults.max_inflight_request_bytes, 262_144);
+        assert_eq!(defaults.ws_connect_timeout, Duration::from_secs(5));
+        assert_eq!(defaults.reconnect_stable, Duration::from_secs(5));
+        assert_eq!(defaults.handover_close_codes, vec![1001, 1006, 1012, 1013]);
+        let ws_cfg = defaults.websocket_config();
+        assert_eq!(ws_cfg.read_buffer_size, 16 * 1024);
+        assert_eq!(ws_cfg.write_buffer_size, 16 * 1024);
+        assert_eq!(ws_cfg.max_message_size, Some(4_194_304));
+        assert_eq!(ws_cfg.max_frame_size, Some(4_194_304));
+
+        let custom = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--max-ws-message-bytes",
+            "65536",
+            "--max-ws-frame-bytes",
+            "16384",
+            "--max-inflight-requests",
+            "128",
+            "--max-inflight-request-bytes",
+            "8192",
+            "--ws-connect-timeout-ms",
+            "1500",
+            "--reconnect-stable-ms",
+            "2000",
+            "--handover-close-codes",
+            "1001,1012",
+        ])))
+        .unwrap();
+        assert_eq!(custom.max_ws_message_bytes, 65_536);
+        assert_eq!(custom.max_ws_frame_bytes, 16_384);
+        assert_eq!(custom.max_inflight_requests, 128);
+        assert_eq!(custom.max_inflight_request_bytes, 8_192);
+        assert_eq!(custom.ws_connect_timeout, Duration::from_millis(1_500));
+        assert_eq!(custom.reconnect_stable, Duration::from_millis(2_000));
+        assert_eq!(custom.handover_close_codes, vec![1001, 1012]);
+
+        // Zero message/frame/in-flight limits or frame > message fail validation.
+        for bad_args in [
+            ["--max-ws-message-bytes", "0"].as_slice(),
+            ["--max-ws-frame-bytes", "0"].as_slice(),
+            ["--max-inflight-requests", "0"].as_slice(),
+            ["--max-inflight-request-bytes", "0"].as_slice(),
+            [
+                "--max-ws-message-bytes",
+                "1024",
+                "--max-ws-frame-bytes",
+                "2048",
+            ]
+            .as_slice(),
+            ["--handover-close-codes", "999"].as_slice(),
+        ] {
+            assert!(
+                RuntimeConfig::from_config(&Config::parse_from(
+                    base.into_iter().chain(bad_args.iter().copied()),
+                ))
+                .is_err(),
+                "expected invalid args {bad_args:?} to fail"
+            );
+        }
     }
 }
