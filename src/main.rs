@@ -4,7 +4,7 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 use ws_relay::config::{Config, RuntimeConfig};
-use ws_relay::serve;
+use ws_relay::serve_with_health_listener;
 
 #[tokio::main]
 async fn main() {
@@ -31,13 +31,26 @@ async fn main() {
         }
     };
 
+    let health_listener = match cli.health_listen {
+        Some(addr) => match TcpListener::bind(addr).await {
+            Ok(l) => Some(l),
+            Err(err) => {
+                eprintln!("failed to bind health listener {addr}: {err}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
 
-    if let Err(err) = serve(runtime_cfg, listener, shutdown_rx).await {
+    if let Err(err) =
+        serve_with_health_listener(runtime_cfg, listener, health_listener, shutdown_rx).await
+    {
         eprintln!("server error: {err}");
         std::process::exit(1);
     }

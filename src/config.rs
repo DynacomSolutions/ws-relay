@@ -18,6 +18,11 @@ pub struct Config {
     #[arg(long, env = "WS_RELAY_LISTEN", default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
 
+    /// Optional dedicated listen address for `/healthz` and `/readyz` probes.
+    /// When set, probes on this port cannot be starved by client traffic on `--listen`.
+    #[arg(long, env = "WS_RELAY_HEALTH_LISTEN")]
+    pub health_listen: Option<SocketAddr>,
+
     /// Upstream HTTP base URL (for example http://127.0.0.1:3000).
     #[arg(long, env = "WS_RELAY_UPSTREAM")]
     pub upstream: String,
@@ -78,7 +83,7 @@ pub struct Config {
     pub max_total_http_retry_body_bytes: usize,
 
     /// Maximum number of concurrent downstream TCP connections accepted by the relay.
-    #[arg(long, env = "WS_RELAY_MAX_CONNECTIONS", default_value_t = 512)]
+    #[arg(long, env = "WS_RELAY_MAX_CONNECTIONS", default_value_t = 256)]
     pub max_connections: usize,
 
     /// Timeout in milliseconds for reading HTTP/1 request headers from downstream clients.
@@ -728,13 +733,22 @@ mod tests {
     #[test]
     fn http_bounds_and_drain_config_defaults_and_validation() {
         let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
-        let cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
-        assert_eq!(cfg.max_connections, 512);
+        let parsed_default = Config::parse_from(base);
+        assert!(parsed_default.health_listen.is_none());
+        let cfg = RuntimeConfig::from_config(&parsed_default).unwrap();
+        assert_eq!(cfg.max_connections, 256);
         assert_eq!(cfg.http_header_read_timeout, Duration::from_secs(15));
         assert_eq!(cfg.http_max_buf_bytes, 32_768);
         assert_eq!(cfg.http_body_read_timeout, Duration::from_secs(15));
         assert_eq!(cfg.max_total_http_retry_body_bytes, 8_388_608);
         assert_eq!(cfg.shutdown_drain_timeout, Duration::from_secs(10));
+
+        let parsed_health =
+            Config::parse_from(base.into_iter().chain(["--health-listen", "0.0.0.0:8081"]));
+        assert_eq!(
+            parsed_health.health_listen,
+            Some("0.0.0.0:8081".parse().unwrap())
+        );
 
         assert!(
             RuntimeConfig::from_config(&Config::parse_from(

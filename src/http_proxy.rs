@@ -162,7 +162,7 @@ pub async fn handle_request(
     .await)
 }
 
-async fn handle_readyz(
+pub(crate) async fn handle_readyz(
     config: &RuntimeConfig,
     shutdown: &watch::Receiver<bool>,
 ) -> Response<ProxyBody> {

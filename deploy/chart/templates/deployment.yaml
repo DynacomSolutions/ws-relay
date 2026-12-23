@@ -1,3 +1,8 @@
+{{- $drainTimeoutMs := int64 .Values.shutdownDrainTimeoutMs -}}
+{{- $gracePeriodSec := int64 .Values.terminationGracePeriodSeconds -}}
+{{- if le (mul $gracePeriodSec 1000) $drainTimeoutMs -}}
+{{- fail (printf "terminationGracePeriodSeconds (%ds) must be greater than shutdownDrainTimeoutMs (%dms)" $gracePeriodSec $drainTimeoutMs) -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,6 +54,8 @@ spec:
               value: {{ .Values.logLevel | quote }}
             - name: WS_RELAY_LISTEN
               value: "0.0.0.0:8080"
+            - name: WS_RELAY_HEALTH_LISTEN
+              value: {{ printf "0.0.0.0:%d" (int64 .Values.healthPort) | quote }}
             - name: WS_RELAY_UPSTREAM
               value: {{ .Values.upstream | quote }}
             {{- if .Values.recordMatch }}
@@ -127,10 +134,13 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            - name: health
+              containerPort: {{ int64 .Values.healthPort }}
+              protocol: TCP
           livenessProbe:
             httpGet:
               path: {{ .Values.healthPath }}
-              port: http
+              port: health
             initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
             periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
@@ -138,7 +148,7 @@ spec:
           readinessProbe:
             httpGet:
               path: {{ .Values.readyPath }}
-              port: http
+              port: health
             initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
             periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}

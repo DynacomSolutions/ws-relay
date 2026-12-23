@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_TYPE};
+use http::header::{CONNECTION, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -25,13 +25,15 @@ use tracing::{debug, info, warn};
 
 use crate::config::{MIN_HTTP_MAX_BUF_BYTES, RuntimeConfig};
 use crate::hold_cache::HoldCacheStore;
-use crate::http_proxy::{RetryBodyBudget, handle_request};
+use crate::http_proxy::{ProxyBody, RetryBodyBudget, handle_readyz, handle_request};
 use crate::metrics::Metrics;
 use crate::ticket_store::WsTicketStore;
 
 const OVERFLOW_PROBE_PERMITS: usize = 8;
 const OVERFLOW_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const OVERFLOW_MAX_BUF_BYTES: usize = MIN_HTTP_MAX_BUF_BYTES;
+const HEALTH_LISTENER_MAX_CONNECTIONS: usize = 32;
+const HEALTH_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn handle_overflow_request(
     req: Request<Incoming>,
@@ -58,10 +60,70 @@ async fn handle_overflow_request(
     Ok(resp)
 }
 
+async fn handle_health_listener_request(
+    req: Request<Incoming>,
+    config: Arc<RuntimeConfig>,
+    conn_semaphore: Arc<Semaphore>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let is_probe_method = req.method() == Method::GET || req.method() == Method::HEAD;
+    let path = req.uri().path();
+
+    let mut resp = if is_probe_method && path == config.health_path {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(
+                Full::new(Bytes::from_static(b"ok\n"))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .expect("health response")
+    } else if is_probe_method && path == config.ready_path {
+        if conn_semaphore.available_permits() == 0 {
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(
+                    Full::new(Bytes::from_static(b"at connection capacity\n"))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                )
+                .expect("readyz capacity response")
+        } else {
+            handle_readyz(&config, &shutdown).await
+        }
+    } else {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(
+                Full::new(Bytes::from_static(b"not found\n"))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .expect("health listener 404 response")
+    };
+
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    Ok(resp)
+}
+
 /// Runs the ws-relay server on the given listener until shutdown is signalled.
 pub async fn serve(
     config: RuntimeConfig,
     listener: TcpListener,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_with_health_listener(config, listener, None, shutdown_rx).await
+}
+
+/// Runs the ws-relay server with an optional dedicated probe listener for `/healthz` and `/readyz`.
+pub async fn serve_with_health_listener(
+    config: RuntimeConfig,
+    listener: TcpListener,
+    health_listener: Option<TcpListener>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let ticket_store = config.ws_ticket_mint.as_ref().map(|mint_cfg| {
@@ -70,13 +132,33 @@ pub async fn serve(
             mint_cfg.pending_ttl,
         ))
     });
-    serve_with_ticket_store(config, listener, shutdown_rx, ticket_store).await
+    serve_with_ticket_store_and_health_listener(
+        config,
+        listener,
+        health_listener,
+        shutdown_rx,
+        ticket_store,
+    )
+    .await
 }
 
 /// Runs the ws-relay server using a caller-provided optional [`WsTicketStore`].
 pub async fn serve_with_ticket_store(
     config: RuntimeConfig,
     listener: TcpListener,
+    shutdown_rx: watch::Receiver<bool>,
+    ticket_store: Option<Arc<WsTicketStore>>,
+) -> std::io::Result<()> {
+    serve_with_ticket_store_and_health_listener(config, listener, None, shutdown_rx, ticket_store)
+        .await
+}
+
+/// Runs the ws-relay server using a caller-provided optional [`WsTicketStore`] and optional
+/// dedicated probe listener.
+pub async fn serve_with_ticket_store_and_health_listener(
+    config: RuntimeConfig,
+    listener: TcpListener,
+    health_listener: Option<TcpListener>,
     mut shutdown_rx: watch::Receiver<bool>,
     ticket_store: Option<Arc<WsTicketStore>>,
 ) -> std::io::Result<()> {
@@ -89,6 +171,7 @@ pub async fn serve_with_ticket_store(
     });
     let conn_semaphore = Arc::new(Semaphore::new(config.max_connections));
     let overflow_semaphore = Arc::new(Semaphore::new(OVERFLOW_PROBE_PERMITS));
+    let health_semaphore = Arc::new(Semaphore::new(HEALTH_LISTENER_MAX_CONNECTIONS));
     let health_path: Arc<str> = Arc::from(config.health_path.as_str());
     let retry_body_budget = Arc::new(RetryBodyBudget::new(config.max_total_http_retry_body_bytes));
     let mut connections = JoinSet::new();
@@ -120,11 +203,20 @@ pub async fn serve_with_ticket_store(
             None
         };
 
-    info!(
-        listen = %listener.local_addr()?,
-        upstream = %config.upstream.authority,
-        "ws-relay listening"
-    );
+    if let Some(ref hl) = health_listener {
+        info!(
+            listen = %listener.local_addr()?,
+            health_listen = %hl.local_addr()?,
+            upstream = %config.upstream.authority,
+            "ws-relay listening"
+        );
+    } else {
+        info!(
+            listen = %listener.local_addr()?,
+            upstream = %config.upstream.authority,
+            "ws-relay listening"
+        );
+    }
 
     loop {
         while connections.try_join_next().is_some() {}
@@ -140,6 +232,80 @@ pub async fn serve_with_ticket_store(
                 if changed.is_err() || *shutdown_rx.borrow() {
                     info!("shutdown signal received; draining active connections");
                     break;
+                }
+            }
+            accepted = async {
+                match health_listener.as_ref() {
+                    Some(hl) => hl.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match accepted {
+                    Ok((stream, peer_addr)) => {
+                        if let Ok(health_permit) = Arc::clone(&health_semaphore).try_acquire_owned() {
+                            let _ = stream.set_nodelay(true);
+                            let cfg = Arc::clone(&config);
+                            let sem = Arc::clone(&conn_semaphore);
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            let svc_shutdown = shutdown_rx.clone();
+                            let conn_drain = drain_tx.clone();
+
+                            connections.spawn(async move {
+                                let io = TokioIo::new(stream);
+                                let service = service_fn(move |req| {
+                                    handle_health_listener_request(
+                                        req,
+                                        Arc::clone(&cfg),
+                                        Arc::clone(&sem),
+                                        svc_shutdown.clone(),
+                                    )
+                                });
+                                let mut builder = http1::Builder::new();
+                                builder
+                                    .timer(TokioTimer::new())
+                                    .header_read_timeout(HEALTH_HEADER_READ_TIMEOUT)
+                                    .max_buf_size(OVERFLOW_MAX_BUF_BYTES)
+                                    .keep_alive(false);
+                                let conn = builder.serve_connection(io, service);
+                                tokio::pin!(conn);
+
+                                if *conn_shutdown.borrow() {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = conn.await;
+                                } else {
+                                    loop {
+                                        tokio::select! {
+                                            res = &mut conn => {
+                                                if let Err(err) = res {
+                                                    debug!(error = %err, peer = %peer_addr, "health listener connection closed");
+                                                }
+                                                break;
+                                            }
+                                            changed = conn_shutdown.changed() => {
+                                                if changed.is_err() || *conn_shutdown.borrow() {
+                                                    conn.as_mut().graceful_shutdown();
+                                                    let _ = conn.await;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                drop(conn_drain);
+                                drop(health_permit);
+                            });
+                        } else {
+                            debug!(
+                                peer = %peer_addr,
+                                "health listener connection cap reached; rejecting incoming connection"
+                            );
+                            drop(stream);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to accept tcp connection on health listener");
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -281,9 +447,10 @@ pub async fn serve_with_ticket_store(
         }
     }
 
-    // Close the listening socket before draining so the kernel stops completing new TCP
+    // Close listening sockets before draining so the kernel stops completing new TCP
     // handshakes into an unaccepted backlog; clients fail fast instead of hanging.
     drop(listener);
+    drop(health_listener);
 
     let drain_deadline = Instant::now() + config.shutdown_drain_timeout;
     let mut drained_cleanly = true;

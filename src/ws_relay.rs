@@ -35,11 +35,13 @@ type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 type UpstreamWs = WebSocketStream<TcpStream>;
 
 const WS_SOCKET_BUFFER_BYTES: usize = 16 * 1024;
+const WS_SOCKET_MAX_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 fn ws_socket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(WS_SOCKET_BUFFER_BYTES)
         .write_buffer_size(WS_SOCKET_BUFFER_BYTES)
+        .max_write_buffer_size(WS_SOCKET_MAX_WRITE_BUFFER_BYTES)
 }
 
 struct ActiveWsGuard {

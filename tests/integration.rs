@@ -148,6 +148,7 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec!["json:type=subscribe".to_string()],
         unrecord_match: vec!["json:type=unsubscribe".to_string()],
@@ -376,6 +377,7 @@ async fn http_sse_streaming_and_health_endpoints_work() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -544,6 +546,7 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -700,6 +703,7 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -793,6 +797,7 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1001,6 +1006,7 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1078,6 +1084,7 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1184,6 +1191,7 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1299,6 +1307,7 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1449,6 +1458,7 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1732,6 +1742,7 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -2030,6 +2041,7 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -2200,6 +2212,7 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],

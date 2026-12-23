@@ -35,6 +35,7 @@ Every CLI flag also accepts an environment variable:
 | Flag | Environment variable | Default | Purpose |
 | --- | --- | --- | --- |
 | `--listen` | `WS_RELAY_LISTEN` | `0.0.0.0:8080` | Bind address for incoming traffic |
+| `--health-listen` | `WS_RELAY_HEALTH_LISTEN` | unset | Optional dedicated bind address for `/healthz` and `/readyz` probes (isolated from client traffic and `--max-connections`) |
 | `--upstream` | `WS_RELAY_UPSTREAM` | required | Upstream HTTP base URL |
 | `--record-match` | `WS_RELAY_RECORD_MATCH` | empty | Comma-separated or repeated subscribe frame matchers |
 | `--unrecord-match` | `WS_RELAY_UNRECORD_MATCH` | empty | Comma-separated or repeated unsubscribe frame matchers |
@@ -44,7 +45,7 @@ Every CLI flag also accepts an environment variable:
 | `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover (1 MiB) |
 | `--max-http-retry-body-bytes` | `WS_RELAY_MAX_HTTP_RETRY_BODY_BYTES` | `1048576` | Maximum bytes buffered per idempotent HTTP request for retries (1 MiB) |
 | `--max-total-http-retry-body-bytes` | `WS_RELAY_MAX_TOTAL_HTTP_RETRY_BODY_BYTES` | `8388608` | Shared global byte budget across all concurrent HTTP retry-body buffers (8 MiB) |
-| `--max-connections` | `WS_RELAY_MAX_CONNECTIONS` | `2048` | Maximum concurrent downstream TCP connections accepted by the relay |
+| `--max-connections` | `WS_RELAY_MAX_CONNECTIONS` | `256` | Maximum concurrent downstream TCP connections accepted by the relay |
 | `--http-header-read-timeout-ms` | `WS_RELAY_HTTP_HEADER_READ_TIMEOUT_MS` | `15000` | Timeout in milliseconds for reading HTTP/1 request headers |
 | `--http-max-buf-bytes` | `WS_RELAY_HTTP_MAX_BUF_BYTES` | `32768` | Maximum HTTP/1 read buffer size in bytes per connection (minimum 8192) |
 | `--http-body-read-timeout-ms` | `WS_RELAY_HTTP_BODY_READ_TIMEOUT_MS` | `15000` | Timeout in milliseconds for reading buffered HTTP request and response bodies |

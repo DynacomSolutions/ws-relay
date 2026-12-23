@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use ws_relay::config::{Config, RuntimeConfig};
-use ws_relay::serve;
+use ws_relay::{serve, serve_with_health_listener};
 
 async fn start_relay(
     upstream_addr: SocketAddr,
@@ -849,4 +849,347 @@ fn max_connections_above_semaphore_limit_is_rejected() {
     ))
     .expect("expected exact Semaphore::MAX_PERMITS to be accepted");
     assert_eq!(ok.max_connections, tokio::sync::Semaphore::MAX_PERMITS);
+}
+
+#[tokio::test]
+async fn dedicated_health_listener_serves_healthz_when_main_and_overflow_are_saturated_by_silent_sockets()
+ {
+    let dummy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = dummy_listener.local_addr().unwrap();
+    drop(dummy_listener);
+
+    let main_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = main_listener.local_addr().unwrap();
+    let health_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_addr = health_listener.local_addr().unwrap();
+
+    let listen_str = relay_addr.to_string();
+    let health_str = health_addr.to_string();
+    let upstream_url = format!("http://{upstream_addr}");
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &listen_str,
+        "--health-listen",
+        &health_str,
+        "--upstream",
+        &upstream_url,
+        "--max-connections",
+        "3",
+        "--http-header-read-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve_with_health_listener(
+        cfg,
+        main_listener,
+        Some(health_listener),
+        shutdown_rx,
+    ));
+
+    // Open 24 silent TCP sockets on the main listener to exhaust all 3 main permits AND all 8
+    // overflow probe permits (plus extras that get dropped).
+    let mut silent_sockets = Vec::new();
+    for _ in 0..24 {
+        if let Ok(sock) = TcpStream::connect(relay_addr).await {
+            silent_sockets.push(sock);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Dedicated health listener must continue serving 200 OK on `/healthz` even while main +
+    // overflow are completely saturated by silent sockets.
+    for _ in 0..10 {
+        let (status, body) = http_get(health_addr, "/healthz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok\n");
+    }
+
+    // `/readyz` on the dedicated health listener reports 503 while main capacity is saturated.
+    let (ready_status, _) = http_get(health_addr, "/readyz").await;
+    assert_eq!(ready_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Non-probe paths on the dedicated health listener return 404.
+    let (other_status, _) = http_get(health_addr, "/metrics").await;
+    assert_eq!(other_status, StatusCode::NOT_FOUND);
+
+    // Drop silent sockets and verify `/readyz` on the dedicated health listener recovers to 200.
+    drop(silent_sockets);
+    let mut ready_recovered = false;
+    for _ in 0..20 {
+        let (status, body) = http_get(health_addr, "/readyz").await;
+        if status == StatusCode::OK && body == "ready\n" {
+            ready_recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready_recovered,
+        "/readyz on dedicated health listener did not recover after silent sockets closed"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .expect("relay shutdown timeout")
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_sigterm_binary_rejects_new_conns_completes_http_closes_ws_1001_and_exits_zero() {
+    use futures_util::{SinkExt, StreamExt};
+    use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::{WebSocketStream, connect_async};
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    // Mock upstream handling both `/ws` WebSocket echo and `/work` gated HTTP request.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (work_arrived_tx, work_arrived_rx) = oneshot::channel::<()>();
+    let work_arrived_tx = Arc::new(tokio::sync::Mutex::new(Some(work_arrived_tx)));
+    let work_release = Arc::new(Notify::new());
+    let (up_shutdown_tx, mut up_shutdown_rx) = watch::channel(false);
+
+    let up_arrived = Arc::clone(&work_arrived_tx);
+    let up_release = Arc::clone(&work_release);
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = up_shutdown_rx.changed() => {
+                    if *up_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = upstream_listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let arrived = Arc::clone(&up_arrived);
+                    let release = Arc::clone(&up_release);
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let arrived = Arc::clone(&arrived);
+                            let release = Arc::clone(&release);
+                            async move {
+                                if req.uri().path() == "/ws" {
+                                    let key = req
+                                        .headers()
+                                        .get(SEC_WEBSOCKET_KEY)
+                                        .unwrap()
+                                        .to_str()
+                                        .unwrap()
+                                        .to_string();
+                                    let accept = derive_accept_key(key.as_bytes());
+                                    let on_upgrade = hyper::upgrade::on(req);
+                                    tokio::spawn(async move {
+                                        if let Ok(upgraded) = on_upgrade.await {
+                                            let mut ws = WebSocketStream::from_raw_socket(
+                                                TokioIo::new(upgraded),
+                                                Role::Server,
+                                                None,
+                                            )
+                                            .await;
+                                            while let Some(Ok(msg)) = ws.next().await {
+                                                if msg.is_close() {
+                                                    break;
+                                                }
+                                                let _ = ws.send(msg).await;
+                                            }
+                                        }
+                                    });
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                                            .header(UPGRADE, "websocket")
+                                            .header(CONNECTION, "Upgrade")
+                                            .header(SEC_WEBSOCKET_ACCEPT, accept)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    );
+                                }
+
+                                if let Some(tx) = arrived.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                                release.notified().await;
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(b"completed\n")))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    // Reserve free ephemeral ports for the spawned binary.
+    let tmp_main = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = tmp_main.local_addr().unwrap();
+    let tmp_health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_addr = tmp_health.local_addr().unwrap();
+    drop(tmp_main);
+    drop(tmp_health);
+
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_ws-relay"))
+        .args([
+            "--listen",
+            &relay_addr.to_string(),
+            "--health-listen",
+            &health_addr.to_string(),
+            "--upstream",
+            &format!("http://{upstream_addr}"),
+            "--shutdown-drain-timeout-ms",
+            "3000",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn ws-relay binary");
+    let pid = child.id();
+    let mut child_guard = ChildGuard(Some(child));
+
+    // Wait for the binary to become healthy on its dedicated health port.
+    let mut healthy = false;
+    for _ in 0..50 {
+        if let Ok(stream) = TcpStream::connect(health_addr).await {
+            drop(stream);
+            let (status, body) = http_get(health_addr, "/healthz").await;
+            if status == StatusCode::OK && body == "ok\n" {
+                healthy = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(healthy, "spawned ws-relay binary did not become healthy");
+
+    // Establish an active WebSocket session through the binary.
+    let (mut ws, resp) = connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .expect("connect ws through binary");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws.send(Message::Text("hello".into())).await.unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws echo timeout")
+        .expect("ws closed early")
+        .expect("ws frame error");
+    assert_eq!(echoed, Message::Text("hello".into()));
+
+    // Start an in-flight HTTP request and wait until upstream receives it.
+    let inflight_http = tokio::spawn(async move { http_get(relay_addr, "/work").await });
+    tokio::time::timeout(Duration::from_secs(2), work_arrived_rx)
+        .await
+        .expect("in-flight HTTP request did not reach upstream")
+        .unwrap();
+
+    // Send real OS SIGTERM to the ws-relay binary.
+    let sigterm_started = Instant::now();
+    let kill_status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("invoke kill -TERM");
+    assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
+
+    // 1. New connections to the main listener must be refused promptly.
+    let mut refused = false;
+    for _ in 0..30 {
+        match TcpStream::connect(relay_addr).await {
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                refused = true;
+                break;
+            }
+            Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(_) => {
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(refused, "new connections were not refused after SIGTERM");
+
+    // 2. Open WebSocket must receive Close 1001 (Going Away).
+    let close_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timed out waiting for WS Close 1001 on SIGTERM")
+        .expect("WS closed without Close frame")
+        .expect("WS error waiting for Close frame");
+    match close_msg {
+        Message::Close(Some(frame)) => {
+            assert_eq!(
+                frame.code,
+                CloseCode::Away,
+                "expected CloseCode::Away (1001), got {:?}",
+                frame.code
+            );
+        }
+        other => panic!("expected Close(1001) frame on SIGTERM, got {other:?}"),
+    }
+    drop(ws);
+
+    // 3. Release in-flight HTTP request and confirm it completes with 200 OK.
+    work_release.notify_one();
+    let (http_status, http_body) = tokio::time::timeout(Duration::from_secs(2), inflight_http)
+        .await
+        .expect("in-flight HTTP request did not finish during SIGTERM drain")
+        .unwrap();
+    assert_eq!(http_status, StatusCode::OK);
+    assert_eq!(http_body, "completed\n");
+
+    // 4. Process must exit cleanly with status 0 well within the 3000ms drain timeout.
+    let mut child = child_guard.0.take().unwrap();
+    let exit_status = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ws-relay binary did not exit within 3s after SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        exit_status.success(),
+        "expected ws-relay binary to exit 0 on SIGTERM, got {exit_status}"
+    );
+    assert!(
+        sigterm_started.elapsed() < Duration::from_millis(2500),
+        "ws-relay took too long to exit after SIGTERM: {:?}",
+        sigterm_started.elapsed()
+    );
+
+    let _ = up_shutdown_tx.send(true);
+    let _ = upstream_task.await;
 }

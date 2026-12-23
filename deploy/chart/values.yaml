@@ -36,11 +36,12 @@ httpRetryDelayMs: 50
 httpRetryMaxBodyBytes: 1048576
 httpRetryTotalBudgetBytes: 8388608
 
-maxConnections: 512
+maxConnections: 256
 httpHeaderTimeoutMs: 15000
 httpMaxHeaderBytes: 32768
 shutdownDrainTimeoutMs: 10000
 
+healthPort: 8081
 healthPath: "/healthz"
 readyPath: "/readyz"
 metricsPath: "/metrics"
@@ -118,7 +119,7 @@ resources:
     cpu: 10m
     memory: 16Mi
   limits:
-    memory: 64Mi
+    memory: 256Mi
 
 nodeSelector: {}
 tolerations: []
