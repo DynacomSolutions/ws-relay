@@ -208,23 +208,36 @@ async fn connection_cap_enforces_limit_and_recovers_when_slots_free() {
         held_conns.push(conn_task);
     }
 
-    // While all 3 slots are occupied, additional connections must be closed cleanly without hanging.
-    for _ in 0..10 {
-        let mut extra = TcpStream::connect(relay_addr).await.unwrap();
-        let _ = extra
-            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await;
-        let mut buf = [0u8; 64];
-        let res = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut buf))
-            .await
-            .expect("saturated connection hung instead of closing");
+    // While all 3 slots are occupied:
+    // - `/healthz` must still succeed (200 OK) via the dedicated overflow probe pool.
+    // - `/readyz` and regular paths must return 503 Service Unavailable and close promptly.
+    for _ in 0..5 {
+        let (status, body) = http_get(relay_addr, "/healthz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok\n");
+
+        let (ready_line, _) = send_raw_and_read_status(
+            relay_addr,
+            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(
-            matches!(res, Ok(0) | Err(_)),
-            "expected connection over cap to be closed without response, got {res:?}"
+            ready_line.starts_with("HTTP/1.1 503"),
+            "expected 503 on /readyz at connection cap, got: {ready_line}"
+        );
+
+        let (app_line, _) = send_raw_and_read_status(
+            relay_addr,
+            b"GET /api/test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            app_line.starts_with("HTTP/1.1 503"),
+            "expected 503 on regular path at connection cap, got: {app_line}"
         );
     }
 
-    // Free one keep-alive connection and confirm a new client succeeds.
+    // Free one keep-alive connection and confirm a new client succeeds on `/readyz`.
     drop(held_senders.pop());
     if let Some(task) = held_conns.pop() {
         let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
@@ -241,7 +254,7 @@ async fn connection_cap_enforces_limit_and_recovers_when_slots_free() {
             });
             let req = Request::builder()
                 .method(Method::GET)
-                .uri("/healthz")
+                .uri("/readyz")
                 .header(HOST, relay_addr.to_string())
                 .body(Full::new(Bytes::new()))
                 .unwrap();
@@ -254,10 +267,7 @@ async fn connection_cap_enforces_limit_and_recovers_when_slots_free() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(
-        recovered,
-        "relay did not accept new connection after slot freed"
-    );
+    assert!(recovered, "relay did not recover /readyz after slot freed");
 
     drop(held_senders);
     let _ = shutdown_tx.send(true);
@@ -679,4 +689,164 @@ async fn sigterm_drain_lets_inflight_http_request_complete_before_deadline() {
 
     let _ = up_shutdown_tx.send(true);
     let _ = upstream_task.await;
+}
+
+#[tokio::test]
+async fn websocket_connections_hold_and_release_permits_while_healthz_stays_up() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{accept_async, connect_async};
+
+    // Mock upstream WebSocket echo server.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (up_shutdown_tx, mut up_shutdown_rx) = watch::channel(false);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = up_shutdown_rx.changed() => {
+                    if *up_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = upstream_listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        if let Ok(mut ws) = accept_async(stream).await {
+                            while let Some(Ok(msg)) = ws.next().await {
+                                if msg.is_close() {
+                                    break;
+                                }
+                                let _ = ws.send(msg).await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let (relay_addr, shutdown_tx, relay_task) = start_relay(
+        upstream_addr,
+        &[
+            "--max-connections",
+            "2",
+            "--http-header-read-timeout-ms",
+            "300",
+        ],
+    )
+    .await;
+
+    let ws_url = format!("ws://{relay_addr}/ws");
+    let (mut ws1, resp1) = connect_async(&ws_url).await.expect("first ws connect");
+    assert_eq!(resp1.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let (mut ws2, resp2) = connect_async(&ws_url).await.expect("second ws connect");
+    assert_eq!(resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Wait past http-header-read-timeout-ms to ensure upgraded WebSockets remain alive and keep
+    // holding their connection permits.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // At 100% WebSocket saturation:
+    // - A 3rd WebSocket upgrade is rejected with 503.
+    // - `/healthz` still returns 200 OK.
+    // - `/readyz` returns 503 Service Unavailable.
+    let third = connect_async(&ws_url).await;
+    assert!(
+        third.is_err(),
+        "expected 3rd WebSocket connection to be rejected at max_connections=2"
+    );
+
+    let (health_status, health_body) = http_get(relay_addr, "/healthz").await;
+    assert_eq!(health_status, StatusCode::OK);
+    assert_eq!(health_body, "ok\n");
+
+    let (ready_line, _) = send_raw_and_read_status(
+        relay_addr,
+        b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ready_line.starts_with("HTTP/1.1 503"),
+        "expected 503 on /readyz at WS saturation, got: {ready_line}"
+    );
+
+    // Close one WebSocket and verify its permit is released.
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    let mut ready_recovered = false;
+    for _ in 0..20 {
+        let (ready_line, _) = send_raw_and_read_status(
+            relay_addr,
+            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if ready_line.starts_with("HTTP/1.1 200") {
+            ready_recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready_recovered,
+        "/readyz did not recover after WebSocket permit was released"
+    );
+
+    let mut ws3_opt = None;
+    for _ in 0..20 {
+        if let Ok((ws, resp)) = connect_async(&ws_url).await {
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            ws3_opt = Some(ws);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut ws3 = ws3_opt.expect("ws reconnect after permit release");
+
+    let _ = ws2.close(None).await;
+    let _ = ws3.close(None).await;
+    drop(ws2);
+    drop(ws3);
+
+    let _ = shutdown_tx.send(true);
+    let _ = up_shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .expect("relay shutdown timeout")
+        .unwrap()
+        .unwrap();
+    let _ = upstream_task.await;
+}
+
+#[test]
+fn max_connections_above_semaphore_limit_is_rejected() {
+    let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+    let too_large = (tokio::sync::Semaphore::MAX_PERMITS + 1).to_string();
+    let err = RuntimeConfig::from_config(&Config::parse_from(
+        base.into_iter().chain(["--max-connections", &too_large]),
+    ))
+    .expect_err("expected --max-connections above Semaphore::MAX_PERMITS to fail");
+    assert!(
+        err.contains("--max-connections"),
+        "unexpected error message: {err}"
+    );
+
+    let max_usize = usize::MAX.to_string();
+    assert!(
+        RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--max-connections", &max_usize]),
+        ))
+        .is_err()
+    );
+
+    let exact_max = tokio::sync::Semaphore::MAX_PERMITS.to_string();
+    let ok = RuntimeConfig::from_config(&Config::parse_from(
+        base.into_iter().chain(["--max-connections", &exact_max]),
+    ))
+    .expect("expected exact Semaphore::MAX_PERMITS to be accepted");
+    assert_eq!(ok.max_connections, tokio::sync::Semaphore::MAX_PERMITS);
 }

@@ -9,6 +9,11 @@ pub mod ws_relay;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_TYPE};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -18,11 +23,40 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::config::RuntimeConfig;
+use crate::config::{MIN_HTTP_MAX_BUF_BYTES, RuntimeConfig};
 use crate::hold_cache::HoldCacheStore;
 use crate::http_proxy::{RetryBodyBudget, handle_request};
 use crate::metrics::Metrics;
 use crate::ticket_store::WsTicketStore;
+
+const OVERFLOW_PROBE_PERMITS: usize = 8;
+const OVERFLOW_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const OVERFLOW_MAX_BUF_BYTES: usize = MIN_HTTP_MAX_BUF_BYTES;
+
+async fn handle_overflow_request(
+    req: Request<Incoming>,
+    health_path: Arc<str>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let is_health = (req.method() == Method::GET || req.method() == Method::HEAD)
+        && req.uri().path() == health_path.as_ref();
+
+    let (status, body) = if is_health {
+        (StatusCode::OK, Bytes::from_static(b"ok\n"))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(b"service unavailable\n"),
+        )
+    };
+
+    let resp = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CONNECTION, "close")
+        .body(Full::new(body))
+        .expect("overflow response");
+    Ok(resp)
+}
 
 /// Runs the ws-relay server on the given listener until shutdown is signalled.
 pub async fn serve(
@@ -54,6 +88,8 @@ pub async fn serve_with_ticket_store(
         ))
     });
     let conn_semaphore = Arc::new(Semaphore::new(config.max_connections));
+    let overflow_semaphore = Arc::new(Semaphore::new(OVERFLOW_PROBE_PERMITS));
+    let health_path: Arc<str> = Arc::from(config.health_path.as_str());
     let retry_body_budget = Arc::new(RetryBodyBudget::new(config.max_total_http_retry_body_bytes));
     let mut connections = JoinSet::new();
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
@@ -109,52 +145,97 @@ pub async fn serve_with_ticket_store(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
-                        let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
-                            debug!(
-                                peer = %peer_addr,
-                                max_connections = config.max_connections,
-                                "connection cap reached; rejecting incoming connection"
-                            );
-                            drop(stream);
-                            continue;
-                        };
-                        let _ = stream.set_nodelay(true);
-                        let cfg = Arc::clone(&config);
-                        let m = Arc::clone(&metrics);
-                        let ts = ticket_store.clone();
-                        let hc = hold_cache.clone();
-                        let budget = Arc::clone(&retry_body_budget);
-                        let mut conn_shutdown = shutdown_rx.clone();
-                        let svc_shutdown = shutdown_rx.clone();
-                        let conn_drain = drain_tx.clone();
+                        if let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() {
+                            let _ = stream.set_nodelay(true);
+                            let cfg = Arc::clone(&config);
+                            let m = Arc::clone(&metrics);
+                            let ts = ticket_store.clone();
+                            let hc = hold_cache.clone();
+                            let budget = Arc::clone(&retry_body_budget);
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            let svc_shutdown = shutdown_rx.clone();
+                            let conn_drain = drain_tx.clone();
 
-                        connections.spawn(async move {
-                            let header_read_timeout = cfg.http_header_read_timeout;
-                            let max_buf_bytes = cfg.http_max_buf_bytes;
-                            let (ws_guard_tx, mut ws_guard_rx) = mpsc::channel::<()>(1);
+                            connections.spawn(async move {
+                                let header_read_timeout = cfg.http_header_read_timeout;
+                                let max_buf_bytes = cfg.http_max_buf_bytes;
+                                let (ws_guard_tx, mut ws_guard_rx) = mpsc::channel::<()>(1);
 
-                            {
+                                {
+                                    let io = TokioIo::new(stream);
+                                    let req_ws_guard = ws_guard_tx.clone();
+                                    let service = service_fn(move |req| {
+                                        handle_request(
+                                            req,
+                                            peer_addr,
+                                            Arc::clone(&cfg),
+                                            Arc::clone(&m),
+                                            ts.clone(),
+                                            hc.clone(),
+                                            Arc::clone(&budget),
+                                            svc_shutdown.clone(),
+                                            req_ws_guard.clone(),
+                                        )
+                                    });
+                                    let mut builder = http1::Builder::new();
+                                    builder
+                                        .timer(TokioTimer::new())
+                                        .header_read_timeout(header_read_timeout)
+                                        .max_buf_size(max_buf_bytes);
+                                    let conn = builder.serve_connection(io, service).with_upgrades();
+                                    tokio::pin!(conn);
+
+                                    if *conn_shutdown.borrow() {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = conn.await;
+                                    } else {
+                                        loop {
+                                            tokio::select! {
+                                                res = &mut conn => {
+                                                    if let Err(err) = res {
+                                                        debug!(error = %err, peer = %peer_addr, "connection closed");
+                                                    }
+                                                    break;
+                                                }
+                                                changed = conn_shutdown.changed() => {
+                                                    if changed.is_err() || *conn_shutdown.borrow() {
+                                                        conn.as_mut().graceful_shutdown();
+                                                        let _ = conn.await;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Hold the connection permit and drain guard until any upgraded
+                                // WebSocket session spawned from this connection finishes.
+                                drop(ws_guard_tx);
+                                let _ = ws_guard_rx.recv().await;
+                                drop(conn_drain);
+                                drop(permit);
+                            });
+                        } else if let Ok(overflow_permit) =
+                            Arc::clone(&overflow_semaphore).try_acquire_owned()
+                        {
+                            let _ = stream.set_nodelay(true);
+                            let health_path = Arc::clone(&health_path);
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            let conn_drain = drain_tx.clone();
+
+                            connections.spawn(async move {
                                 let io = TokioIo::new(stream);
-                                let req_ws_guard = ws_guard_tx.clone();
                                 let service = service_fn(move |req| {
-                                    handle_request(
-                                        req,
-                                        peer_addr,
-                                        Arc::clone(&cfg),
-                                        Arc::clone(&m),
-                                        ts.clone(),
-                                        hc.clone(),
-                                        Arc::clone(&budget),
-                                        svc_shutdown.clone(),
-                                        req_ws_guard.clone(),
-                                    )
+                                    handle_overflow_request(req, Arc::clone(&health_path))
                                 });
                                 let mut builder = http1::Builder::new();
                                 builder
                                     .timer(TokioTimer::new())
-                                    .header_read_timeout(header_read_timeout)
-                                    .max_buf_size(max_buf_bytes);
-                                let conn = builder.serve_connection(io, service).with_upgrades();
+                                    .header_read_timeout(OVERFLOW_HEADER_READ_TIMEOUT)
+                                    .max_buf_size(OVERFLOW_MAX_BUF_BYTES)
+                                    .keep_alive(false);
+                                let conn = builder.serve_connection(io, service);
                                 tokio::pin!(conn);
 
                                 if *conn_shutdown.borrow() {
@@ -165,7 +246,7 @@ pub async fn serve_with_ticket_store(
                                         tokio::select! {
                                             res = &mut conn => {
                                                 if let Err(err) = res {
-                                                    debug!(error = %err, peer = %peer_addr, "connection closed");
+                                                    debug!(error = %err, peer = %peer_addr, "overflow connection closed");
                                                 }
                                                 break;
                                             }
@@ -179,15 +260,18 @@ pub async fn serve_with_ticket_store(
                                         }
                                     }
                                 }
-                            }
 
-                            // Hold the connection permit and drain guard until any upgraded
-                            // WebSocket session spawned from this connection finishes.
-                            drop(ws_guard_tx);
-                            let _ = ws_guard_rx.recv().await;
-                            drop(conn_drain);
-                            drop(permit);
-                        });
+                                drop(conn_drain);
+                                drop(overflow_permit);
+                            });
+                        } else {
+                            debug!(
+                                peer = %peer_addr,
+                                max_connections = config.max_connections,
+                                "connection cap and overflow pool reached; rejecting incoming connection"
+                            );
+                            drop(stream);
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to accept tcp connection");

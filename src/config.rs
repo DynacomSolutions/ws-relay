@@ -78,7 +78,7 @@ pub struct Config {
     pub max_total_http_retry_body_bytes: usize,
 
     /// Maximum number of concurrent downstream TCP connections accepted by the relay.
-    #[arg(long, env = "WS_RELAY_MAX_CONNECTIONS", default_value_t = 2_048)]
+    #[arg(long, env = "WS_RELAY_MAX_CONNECTIONS", default_value_t = 512)]
     pub max_connections: usize,
 
     /// Timeout in milliseconds for reading HTTP/1 request headers from downstream clients.
@@ -510,6 +510,12 @@ impl RuntimeConfig {
         if cfg.max_connections == 0 {
             return Err("--max-connections must be at least 1".into());
         }
+        if cfg.max_connections > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(format!(
+                "--max-connections must not exceed {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            ));
+        }
         if cfg.http_max_buf_bytes < MIN_HTTP_MAX_BUF_BYTES {
             return Err(format!(
                 "--http-max-buf-bytes must be at least {MIN_HTTP_MAX_BUF_BYTES}"
@@ -723,7 +729,7 @@ mod tests {
     fn http_bounds_and_drain_config_defaults_and_validation() {
         let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
         let cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
-        assert_eq!(cfg.max_connections, 2_048);
+        assert_eq!(cfg.max_connections, 512);
         assert_eq!(cfg.http_header_read_timeout, Duration::from_secs(15));
         assert_eq!(cfg.http_max_buf_bytes, 32_768);
         assert_eq!(cfg.http_body_read_timeout, Duration::from_secs(15));

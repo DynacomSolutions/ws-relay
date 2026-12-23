@@ -19,9 +19,9 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{WebSocketStream, client_async};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use tracing::{debug, info, warn};
 
 use crate::config::{RuntimeConfig, WsTicketMintConfig};
@@ -33,6 +33,14 @@ use crate::ticket_store::{TicketLease, WsTicketStore, extract_query_param, repla
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 type UpstreamWs = WebSocketStream<TcpStream>;
+
+const WS_SOCKET_BUFFER_BYTES: usize = 16 * 1024;
+
+fn ws_socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(WS_SOCKET_BUFFER_BYTES)
+        .write_buffer_size(WS_SOCKET_BUFFER_BYTES)
+}
 
 struct ActiveWsGuard {
     metrics: Arc<Metrics>,
@@ -357,9 +365,12 @@ pub async fn handle_websocket_upgrade(
         let _drain = drain_guard;
         match on_upgrade.await {
             Ok(upgraded) => {
-                let downstream_ws =
-                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                        .await;
+                let downstream_ws = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(ws_socket_config()),
+                )
+                .await;
                 run_relay_session(downstream_ws, upstream_ws, spec, config, metrics, shutdown)
                     .await;
             }
@@ -526,7 +537,7 @@ async fn connect_upstream_once_with_uri(
 
     let request = build_upstream_ws_request_for_uri(ws_uri, forwarded_headers)?;
 
-    client_async(request, stream)
+    client_async_with_config(request, stream, Some(ws_socket_config()))
         .await
         .map_err(|err| format!("upstream ws handshake failed: {err}"))
 }
