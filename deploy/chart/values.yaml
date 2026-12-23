@@ -26,6 +26,7 @@ recordKeyField: ""
 maxRecordedFrames: 256
 maxBufferFrames: 256
 maxBufferBytes: 1048576
+maxTotalBufferBytes: 33554432
 
 reconnectInitialMs: 25
 reconnectMaxMs: 500
@@ -39,6 +40,7 @@ httpRetryTotalBudgetBytes: 8388608
 maxConnections: 256
 httpHeaderTimeoutMs: 15000
 httpMaxHeaderBytes: 32768
+httpBodyReadTimeoutMs: 15000
 shutdownDrainTimeoutMs: 10000
 
 healthPort: 8081

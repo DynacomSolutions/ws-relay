@@ -62,9 +62,17 @@ pub struct Config {
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_FRAMES", default_value_t = 256)]
     pub max_buffer_frames: usize,
 
-    /// Maximum total bytes buffered during an upstream handover.
+    /// Maximum total bytes buffered during an upstream handover per WebSocket connection.
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_BYTES", default_value_t = 1_048_576)]
     pub max_buffer_bytes: usize,
+
+    /// Maximum total bytes buffered across all concurrent WebSocket handover buffers.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_TOTAL_BUFFER_BYTES",
+        default_value_t = 33_554_432
+    )]
+    pub max_total_buffer_bytes: usize,
 
     /// Maximum WebSocket message size in bytes enforced on both downstream and upstream sockets.
     #[arg(
@@ -391,6 +399,7 @@ pub struct RuntimeConfig {
     pub max_recorded_bytes: usize,
     pub max_buffer_frames: usize,
     pub max_buffer_bytes: usize,
+    pub max_total_buffer_bytes: usize,
     pub max_ws_message_bytes: usize,
     pub max_ws_frame_bytes: usize,
     pub max_inflight_requests: usize,
@@ -569,6 +578,9 @@ impl RuntimeConfig {
             })
         };
 
+        if cfg.max_total_buffer_bytes == 0 {
+            return Err("--max-total-buffer-bytes must be greater than 0".into());
+        }
         if cfg.max_connections == 0 {
             return Err("--max-connections must be at least 1".into());
         }
@@ -615,6 +627,7 @@ impl RuntimeConfig {
             max_recorded_bytes: cfg.max_recorded_bytes,
             max_buffer_frames: cfg.max_buffer_frames,
             max_buffer_bytes: cfg.max_buffer_bytes,
+            max_total_buffer_bytes: cfg.max_total_buffer_bytes,
             max_ws_message_bytes: cfg.max_ws_message_bytes,
             max_ws_frame_bytes: cfg.max_ws_frame_bytes,
             max_inflight_requests: cfg.max_inflight_requests,
@@ -823,6 +836,7 @@ mod tests {
         assert!(parsed_default.health_listen.is_none());
         let cfg = RuntimeConfig::from_config(&parsed_default).unwrap();
         assert_eq!(cfg.max_connections, 256);
+        assert_eq!(cfg.max_total_buffer_bytes, 33_554_432);
         assert_eq!(cfg.http_header_read_timeout, Duration::from_secs(15));
         assert_eq!(cfg.http_max_buf_bytes, 32_768);
         assert_eq!(cfg.http_body_read_timeout, Duration::from_secs(15));
@@ -838,6 +852,12 @@ mod tests {
 
         assert!(
             RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter().chain(["--max-total-buffer-bytes", "0"]),
+            ))
+            .is_err()
+        );
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(
                 base.into_iter().chain(["--max-connections", "0"]),
             ))
             .is_err()
@@ -849,6 +869,8 @@ mod tests {
             .is_err()
         );
         let custom = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--max-total-buffer-bytes",
+            "4194304",
             "--max-connections",
             "64",
             "--http-header-read-timeout-ms",
@@ -863,6 +885,7 @@ mod tests {
             "1500",
         ])))
         .unwrap();
+        assert_eq!(custom.max_total_buffer_bytes, 4_194_304);
         assert_eq!(custom.max_connections, 64);
         assert_eq!(custom.http_header_read_timeout, Duration::from_millis(2500));
         assert_eq!(custom.http_max_buf_bytes, 16_384);

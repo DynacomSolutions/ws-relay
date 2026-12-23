@@ -27,6 +27,7 @@ use crate::config::{MIN_HTTP_MAX_BUF_BYTES, RuntimeConfig};
 use crate::hold_cache::HoldCacheStore;
 use crate::http_proxy::{ProxyBody, RetryBodyBudget, handle_readyz, handle_request};
 use crate::metrics::Metrics;
+use crate::recorder::GlobalHandoverBufferBudget;
 use crate::ticket_store::WsTicketStore;
 
 const OVERFLOW_PROBE_PERMITS: usize = 8;
@@ -174,6 +175,9 @@ pub async fn serve_with_ticket_store_and_health_listener(
     let health_semaphore = Arc::new(Semaphore::new(HEALTH_LISTENER_MAX_CONNECTIONS));
     let health_path: Arc<str> = Arc::from(config.health_path.as_str());
     let retry_body_budget = Arc::new(RetryBodyBudget::new(config.max_total_http_retry_body_bytes));
+    let handover_buffer_budget = Arc::new(GlobalHandoverBufferBudget::new(
+        config.max_total_buffer_bytes,
+    ));
     let mut connections = JoinSet::new();
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
 
@@ -318,6 +322,7 @@ pub async fn serve_with_ticket_store_and_health_listener(
                             let ts = ticket_store.clone();
                             let hc = hold_cache.clone();
                             let budget = Arc::clone(&retry_body_budget);
+                            let ws_buffer_budget = Arc::clone(&handover_buffer_budget);
                             let mut conn_shutdown = shutdown_rx.clone();
                             let svc_shutdown = shutdown_rx.clone();
                             let conn_drain = drain_tx.clone();
@@ -339,6 +344,7 @@ pub async fn serve_with_ticket_store_and_health_listener(
                                             ts.clone(),
                                             hc.clone(),
                                             Arc::clone(&budget),
+                                            Arc::clone(&ws_buffer_budget),
                                             svc_shutdown.clone(),
                                             req_ws_guard.clone(),
                                         )

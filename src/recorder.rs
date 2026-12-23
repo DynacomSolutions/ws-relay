@@ -2,6 +2,8 @@ use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Generic frame matcher supporting prefix and JSON field equality rules.
@@ -932,6 +934,64 @@ impl FrameRecorder {
     }
 }
 
+/// Shared byte budget bounding total handover buffer memory across all active WebSocket sessions.
+#[derive(Debug)]
+pub struct GlobalHandoverBufferBudget {
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+}
+
+impl GlobalHandoverBufferBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn available(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_bytes())
+    }
+
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.used_bytes.fetch_sub(bytes, Ordering::Release);
+        }
+    }
+}
+
 /// Bounded queue for client frames received while upstream is reconnecting.
 #[derive(Debug)]
 pub struct FrameBuffer {
@@ -939,6 +999,7 @@ pub struct FrameBuffer {
     max_bytes: usize,
     total_bytes: usize,
     frames: VecDeque<(Message, usize)>,
+    global_budget: Option<Arc<GlobalHandoverBufferBudget>>,
 }
 
 impl FrameBuffer {
@@ -948,6 +1009,21 @@ impl FrameBuffer {
             max_bytes,
             total_bytes: 0,
             frames: VecDeque::new(),
+            global_budget: None,
+        }
+    }
+
+    pub fn with_global_budget(
+        max_frames: usize,
+        max_bytes: usize,
+        global_budget: Arc<GlobalHandoverBufferBudget>,
+    ) -> Self {
+        Self {
+            max_frames,
+            max_bytes,
+            total_bytes: 0,
+            frames: VecDeque::new(),
+            global_budget: Some(global_budget),
         }
     }
 
@@ -957,15 +1033,31 @@ impl FrameBuffer {
         if self.max_frames == 0 || size > self.max_bytes {
             return 1;
         }
+        if let Some(ref budget) = self.global_budget
+            && size > budget.max_bytes()
+        {
+            return 1;
+        }
 
         let mut dropped = 0u64;
-        while self.frames.len() >= self.max_frames || self.total_bytes + size > self.max_bytes {
+        while self.frames.len() >= self.max_frames
+            || self.total_bytes.saturating_add(size) > self.max_bytes
+        {
             if let Some((_, old_size)) = self.frames.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(old_size);
+                if let Some(ref budget) = self.global_budget {
+                    budget.release(old_size);
+                }
                 dropped += 1;
             } else {
                 break;
             }
+        }
+
+        if let Some(ref budget) = self.global_budget
+            && !budget.try_reserve(size)
+        {
+            return dropped + 1;
         }
 
         self.total_bytes += size;
@@ -980,11 +1072,38 @@ impl FrameBuffer {
     pub fn pop_front(&mut self) -> Option<Message> {
         let (msg, size) = self.frames.pop_front()?;
         self.total_bytes = self.total_bytes.saturating_sub(size);
+        if let Some(ref budget) = self.global_budget {
+            budget.release(size);
+        }
         Some(msg)
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        if self.total_bytes > 0 {
+            if let Some(ref budget) = self.global_budget {
+                budget.release(self.total_bytes);
+            }
+            self.total_bytes = 0;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -1811,6 +1930,77 @@ mod tests {
         // Frame larger than max_bytes is dropped immediately.
         assert_eq!(buf.push(Message::Text("01234567890".into())), 1);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn global_handover_buffer_budget_shared_and_released_on_pop_clear_drop() {
+        let budget = Arc::new(GlobalHandoverBufferBudget::new(16));
+        assert_eq!(budget.max_bytes(), 16);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.available(), 16);
+
+        let mut b1 = FrameBuffer::with_global_budget(8, 16, Arc::clone(&budget));
+        let mut b2 = FrameBuffer::with_global_budget(8, 16, Arc::clone(&budget));
+
+        assert_eq!(b1.push(Message::Text("12345678".into())), 0); // 8 bytes
+        assert_eq!(budget.used_bytes(), 8);
+        assert_eq!(b2.push(Message::Text("abcdefgh".into())), 0); // 8 bytes -> 16 total
+        assert_eq!(budget.used_bytes(), 16);
+        assert_eq!(budget.available(), 0);
+
+        // Global budget exhausted: pushes on either session drop and do not exceed max_bytes.
+        assert_eq!(b1.push(Message::Text("z".into())), 1);
+        assert_eq!(b2.push(Message::Text("y".into())), 1);
+        assert_eq!(budget.used_bytes(), 16);
+
+        // Popping from b1 frees 8 bytes for b2.
+        assert_eq!(b1.pop_front(), Some(Message::Text("12345678".into())));
+        assert_eq!(budget.used_bytes(), 8);
+        assert_eq!(b2.push(Message::Text("ijkl".into())), 0); // 4 bytes -> 12 total
+        assert_eq!(budget.used_bytes(), 12);
+
+        // Clear releases remaining bytes on b2.
+        b2.clear();
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(b2.len(), 0);
+        assert_eq!(b2.total_bytes(), 0);
+
+        // Drop releases bytes automatically.
+        {
+            let mut b3 = FrameBuffer::with_global_budget(8, 16, Arc::clone(&budget));
+            assert_eq!(b3.push(Message::Text("123456".into())), 0);
+            assert_eq!(budget.used_bytes(), 6);
+        }
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn global_handover_buffer_budget_caps_256_sessions() {
+        let cap = 32 * 1024; // 32 KiB global cap
+        let budget = Arc::new(GlobalHandoverBufferBudget::new(cap));
+        let mut buffers: Vec<FrameBuffer> = (0..256)
+            .map(|_| FrameBuffer::with_global_budget(256, 1_048_576, Arc::clone(&budget)))
+            .collect();
+
+        let payload = "x".repeat(1024); // 1 KiB per frame
+        let mut total_dropped = 0u64;
+        for buf in &mut buffers {
+            for _ in 0..4 {
+                total_dropped += buf.push(Message::Text(payload.clone().into()));
+                assert!(budget.used_bytes() <= cap);
+            }
+        }
+
+        // Only 32 frames (32 KiB) fit out of 256 * 4 = 1024 frames.
+        assert_eq!(budget.used_bytes(), cap);
+        assert_eq!(total_dropped, (256 * 4 - 32) as u64);
+
+        let sum_bytes: usize = buffers.iter().map(FrameBuffer::total_bytes).sum();
+        assert_eq!(sum_bytes, cap);
+
+        drop(buffers);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.available(), cap);
     }
 
     #[test]

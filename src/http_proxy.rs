@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 use crate::config::{HoldCacheConfig, RuntimeConfig, WsTicketMintConfig};
 use crate::hold_cache::{HoldCacheKey, HoldCacheStore, filter_options_cache_headers};
 use crate::metrics::Metrics;
+use crate::recorder::GlobalHandoverBufferBudget;
 use crate::ticket_store::{MintCredential, WsTicketStore, extract_ticket_from_json};
 use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade, redact_uri};
 
@@ -114,6 +115,7 @@ pub async fn handle_request(
     ticket_store: Option<Arc<WsTicketStore>>,
     hold_cache: Option<Arc<HoldCacheStore>>,
     retry_body_budget: Arc<RetryBodyBudget>,
+    handover_buffer_budget: Arc<GlobalHandoverBufferBudget>,
     shutdown: watch::Receiver<bool>,
     drain_guard: mpsc::Sender<()>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
@@ -143,6 +145,7 @@ pub async fn handle_request(
             config,
             metrics,
             ticket_store,
+            handover_buffer_budget,
             shutdown,
             drain_guard,
         )

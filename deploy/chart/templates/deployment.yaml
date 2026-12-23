@@ -3,6 +3,10 @@
 {{- if le (mul $gracePeriodSec 1000) $drainTimeoutMs -}}
 {{- fail (printf "terminationGracePeriodSeconds (%ds) must be greater than shutdownDrainTimeoutMs (%dms)" $gracePeriodSec $drainTimeoutMs) -}}
 {{- end -}}
+{{- $healthPort := int64 .Values.healthPort -}}
+{{- if eq $healthPort 8080 -}}
+{{- fail "healthPort must not equal the main listener port (8080)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,6 +80,8 @@ spec:
               value: {{ int64 .Values.maxBufferFrames | quote }}
             - name: WS_RELAY_MAX_BUFFER_BYTES
               value: {{ int64 .Values.maxBufferBytes | quote }}
+            - name: WS_RELAY_MAX_TOTAL_BUFFER_BYTES
+              value: {{ int64 .Values.maxTotalBufferBytes | quote }}
             - name: WS_RELAY_RECONNECT_INITIAL_MS
               value: {{ int64 .Values.reconnectInitialMs | quote }}
             - name: WS_RELAY_RECONNECT_MAX_MS
@@ -96,6 +102,8 @@ spec:
               value: {{ int64 .Values.httpHeaderTimeoutMs | quote }}
             - name: WS_RELAY_HTTP_MAX_BUF_BYTES
               value: {{ int64 .Values.httpMaxHeaderBytes | quote }}
+            - name: WS_RELAY_HTTP_BODY_READ_TIMEOUT_MS
+              value: {{ int64 .Values.httpBodyReadTimeoutMs | quote }}
             - name: WS_RELAY_SHUTDOWN_DRAIN_TIMEOUT_MS
               value: {{ int64 .Values.shutdownDrainTimeoutMs | quote }}
             - name: WS_RELAY_HEALTH_PATH
