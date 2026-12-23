@@ -43,7 +43,7 @@ Every CLI flag also accepts an environment variable:
 | `--max-recorded-frames` | `WS_RELAY_MAX_RECORDED_FRAMES` | `256` | Maximum recorded subscribe frames per WebSocket |
 | `--max-buffer-frames` | `WS_RELAY_MAX_BUFFER_FRAMES` | `256` | Maximum client frames buffered during handover |
 | `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover per WebSocket (1 MiB) |
-| `--max-total-buffer-bytes` | `WS_RELAY_MAX_TOTAL_BUFFER_BYTES` | `33554432` | Shared global byte budget across all concurrent WebSocket handover buffers (32 MiB) |
+| `--max-total-buffer-bytes` | `WS_RELAY_MAX_TOTAL_BUFFER_BYTES` | `33554432` | Shared handover pool across all sessions (32 MiB; a burst of sessions can exhaust it during an outage, dropping further frames and incrementing `ws_relay_buffered_drops_total`) |
 | `--max-ws-message-bytes` | `WS_RELAY_MAX_WS_MESSAGE_BYTES` | `4194304` | Maximum WebSocket message size in bytes on downstream and upstream sockets (4 MiB; closes with `1009` on overflow) |
 | `--max-ws-frame-bytes` | `WS_RELAY_MAX_WS_FRAME_BYTES` | `4194304` | Maximum single WebSocket frame payload size in bytes on downstream and upstream sockets (4 MiB; closes with `1009` on overflow) |
 | `--max-inflight-requests` | `WS_RELAY_MAX_INFLIGHT_REQUESTS` | `1024` | Maximum in-flight non-subscription RPC requests tracked per WebSocket connection (closes with `1008` on overflow) |

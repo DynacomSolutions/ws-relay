@@ -5,6 +5,23 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+/// Copies a message payload into a right-sized standalone allocation so small
+/// frames sliced from tungstenite's large read buffer do not pin that buffer.
+fn detach_message(msg: &Message) -> Message {
+    match msg {
+        Message::Text(t) => Message::Text(t.as_str().to_owned().into()),
+        Message::Binary(b) => Message::Binary(b.to_vec().into()),
+        Message::Ping(b) => Message::Ping(b.to_vec().into()),
+        Message::Pong(b) => Message::Pong(b.to_vec().into()),
+        Message::Close(c) => Message::Close(c.as_ref().map(|cf| CloseFrame {
+            code: cf.code,
+            reason: cf.reason.as_str().to_owned().into(),
+        })),
+        Message::Frame(f) => Message::Frame(f.clone()),
+    }
+}
 
 /// Generic frame matcher supporting prefix and JSON field equality rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,7 +654,7 @@ impl FrameRecorder {
         self.total_recorded_bytes += size;
         self.entries.push(RecordedEntry {
             key,
-            message: msg.clone(),
+            message: detach_message(msg),
             size,
         });
     }
@@ -1061,7 +1078,7 @@ impl FrameBuffer {
         }
 
         self.total_bytes += size;
-        self.frames.push_back((msg, size));
+        self.frames.push_back((detach_message(&msg), size));
         dropped
     }
 
@@ -2315,5 +2332,63 @@ mod tests {
         assert_eq!(recorder.observe(&unsub_num), ObserveOutcome::Unrecorded);
         assert_eq!(recorder.observe(&unsub_bool), ObserveOutcome::Unrecorded);
         assert_eq!(recorder.replay_frames(), vec![sub_str]);
+    }
+
+    #[test]
+    fn frame_buffer_and_recorder_detach_bytes_slices() {
+        let backing_len = 4 * 1024 * 1024;
+        let mut raw = vec![b'x'; backing_len];
+        let text_slice = br#"{"type":"sub"}"#;
+        raw[..text_slice.len()].copy_from_slice(text_slice);
+        let backing = tokio_tungstenite::tungstenite::Bytes::from(raw);
+        let backing_start = backing.as_ptr() as usize;
+        let backing_end = backing_start + backing_len;
+
+        let text_bytes = backing.slice(..text_slice.len());
+        let text_utf8 = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(text_bytes).unwrap();
+        let text_msg = Message::Text(text_utf8);
+        let bin_msg = Message::Binary(backing.slice(100..108));
+
+        let mut buf = FrameBuffer::new(4, 1024);
+        assert_eq!(buf.push(text_msg.clone()), 0);
+        assert_eq!(buf.push(bin_msg.clone()), 0);
+
+        match buf.pop_front().unwrap() {
+            Message::Text(t) => {
+                let ptr = t.as_bytes().as_ptr() as usize;
+                assert!(
+                    ptr < backing_start || ptr >= backing_end,
+                    "FrameBuffer Text frame still points into 4 MiB backing buffer"
+                );
+                assert_eq!(t.as_str(), r#"{"type":"sub"}"#);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+        match buf.pop_front().unwrap() {
+            Message::Binary(b) => {
+                let ptr = b.as_ptr() as usize;
+                assert!(
+                    ptr < backing_start || ptr >= backing_end,
+                    "FrameBuffer Binary frame still points into 4 MiB backing buffer"
+                );
+                assert_eq!(b.as_ref(), b"xxxxxxxx");
+            }
+            other => panic!("expected Binary, got {other:?}"),
+        }
+
+        let rec = FrameMatcher::parse(r#"prefix:{"type":"sub""#).unwrap();
+        let mut recorder = FrameRecorder::new(vec![rec], vec![], None, 8, 1024);
+        assert_eq!(recorder.observe(&text_msg), ObserveOutcome::Recorded);
+        match recorder.replay_frames().pop().unwrap() {
+            Message::Text(t) => {
+                let ptr = t.as_bytes().as_ptr() as usize;
+                assert!(
+                    ptr < backing_start || ptr >= backing_end,
+                    "FrameRecorder Text frame still points into 4 MiB backing buffer"
+                );
+                assert_eq!(t.as_str(), r#"{"type":"sub"}"#);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
     }
 }

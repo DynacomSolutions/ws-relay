@@ -82,6 +82,10 @@ spec:
               value: {{ int64 .Values.maxBufferBytes | quote }}
             - name: WS_RELAY_MAX_TOTAL_BUFFER_BYTES
               value: {{ int64 .Values.maxTotalBufferBytes | quote }}
+            - name: WS_RELAY_MAX_WS_MESSAGE_BYTES
+              value: {{ int64 .Values.maxWsMessageBytes | quote }}
+            - name: WS_RELAY_MAX_WS_FRAME_BYTES
+              value: {{ int64 .Values.maxWsFrameBytes | quote }}
             - name: WS_RELAY_RECONNECT_INITIAL_MS
               value: {{ int64 .Values.reconnectInitialMs | quote }}
             - name: WS_RELAY_RECONNECT_MAX_MS

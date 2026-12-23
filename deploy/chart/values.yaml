@@ -27,6 +27,8 @@ maxRecordedFrames: 256
 maxBufferFrames: 256
 maxBufferBytes: 1048576
 maxTotalBufferBytes: 33554432
+maxWsMessageBytes: 4194304
+maxWsFrameBytes: 4194304
 
 reconnectInitialMs: 25
 reconnectMaxMs: 500
