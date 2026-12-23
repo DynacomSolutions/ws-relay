@@ -11,15 +11,16 @@ use std::time::Duration;
 
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::RuntimeConfig;
 use crate::hold_cache::HoldCacheStore;
-use crate::http_proxy::handle_request;
+use crate::http_proxy::{RetryBodyBudget, handle_request};
 use crate::metrics::Metrics;
 use crate::ticket_store::WsTicketStore;
 
@@ -52,6 +53,8 @@ pub async fn serve_with_ticket_store(
             hc.max_options_entries,
         ))
     });
+    let conn_semaphore = Arc::new(Semaphore::new(config.max_connections));
+    let retry_body_budget = Arc::new(RetryBodyBudget::new(config.max_total_http_retry_body_bytes));
     let mut connections = JoinSet::new();
     let (drain_tx, mut drain_rx) = mpsc::channel::<()>(1);
 
@@ -88,9 +91,17 @@ pub async fn serve_with_ticket_store(
     );
 
     loop {
+        while connections.try_join_next().is_some() {}
+
+        if *shutdown_rx.borrow() {
+            info!("shutdown signal received; draining active connections");
+            break;
+        }
+
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     info!("shutdown signal received; draining active connections");
                     break;
                 }
@@ -98,47 +109,84 @@ pub async fn serve_with_ticket_store(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
+                        let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                            debug!(
+                                peer = %peer_addr,
+                                max_connections = config.max_connections,
+                                "connection cap reached; rejecting incoming connection"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let cfg = Arc::clone(&config);
                         let m = Arc::clone(&metrics);
                         let ts = ticket_store.clone();
                         let hc = hold_cache.clone();
+                        let budget = Arc::clone(&retry_body_budget);
                         let mut conn_shutdown = shutdown_rx.clone();
                         let svc_shutdown = shutdown_rx.clone();
                         let conn_drain = drain_tx.clone();
 
                         connections.spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let service = service_fn(move |req| {
-                                handle_request(
-                                    req,
-                                    peer_addr,
-                                    Arc::clone(&cfg),
-                                    Arc::clone(&m),
-                                    ts.clone(),
-                                    hc.clone(),
-                                    svc_shutdown.clone(),
-                                    conn_drain.clone(),
-                                )
-                            });
-                            let conn = http1::Builder::new()
-                                .serve_connection(io, service)
-                                .with_upgrades();
-                            tokio::pin!(conn);
+                            let header_read_timeout = cfg.http_header_read_timeout;
+                            let max_buf_bytes = cfg.http_max_buf_bytes;
+                            let (ws_guard_tx, mut ws_guard_rx) = mpsc::channel::<()>(1);
 
-                            tokio::select! {
-                                res = &mut conn => {
-                                    if let Err(err) = res {
-                                        debug!(error = %err, peer = %peer_addr, "connection closed");
-                                    }
-                                }
-                                _ = conn_shutdown.changed() => {
-                                    if *conn_shutdown.borrow() {
-                                        conn.as_mut().graceful_shutdown();
-                                        let _ = conn.await;
+                            {
+                                let io = TokioIo::new(stream);
+                                let req_ws_guard = ws_guard_tx.clone();
+                                let service = service_fn(move |req| {
+                                    handle_request(
+                                        req,
+                                        peer_addr,
+                                        Arc::clone(&cfg),
+                                        Arc::clone(&m),
+                                        ts.clone(),
+                                        hc.clone(),
+                                        Arc::clone(&budget),
+                                        svc_shutdown.clone(),
+                                        req_ws_guard.clone(),
+                                    )
+                                });
+                                let mut builder = http1::Builder::new();
+                                builder
+                                    .timer(TokioTimer::new())
+                                    .header_read_timeout(header_read_timeout)
+                                    .max_buf_size(max_buf_bytes);
+                                let conn = builder.serve_connection(io, service).with_upgrades();
+                                tokio::pin!(conn);
+
+                                if *conn_shutdown.borrow() {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = conn.await;
+                                } else {
+                                    loop {
+                                        tokio::select! {
+                                            res = &mut conn => {
+                                                if let Err(err) = res {
+                                                    debug!(error = %err, peer = %peer_addr, "connection closed");
+                                                }
+                                                break;
+                                            }
+                                            changed = conn_shutdown.changed() => {
+                                                if changed.is_err() || *conn_shutdown.borrow() {
+                                                    conn.as_mut().graceful_shutdown();
+                                                    let _ = conn.await;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+
+                            // Hold the connection permit and drain guard until any upgraded
+                            // WebSocket session spawned from this connection finishes.
+                            drop(ws_guard_tx);
+                            let _ = ws_guard_rx.recv().await;
+                            drop(conn_drain);
+                            drop(permit);
                         });
                     }
                     Err(err) => {
@@ -147,16 +195,83 @@ pub async fn serve_with_ticket_store(
                 }
             }
         }
-
-        while connections.try_join_next().is_some() {}
     }
 
-    while connections.join_next().await.is_some() {}
-    if let Some(task) = sweep_task {
-        let _ = task.await;
+    // Close the listening socket before draining so the kernel stops completing new TCP
+    // handshakes into an unaccepted backlog; clients fail fast instead of hanging.
+    drop(listener);
+
+    let drain_deadline = Instant::now() + config.shutdown_drain_timeout;
+    let mut drained_cleanly = true;
+
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if !connections.is_empty() {
+                drained_cleanly = false;
+                warn!(
+                    remaining_connections = connections.len(),
+                    timeout_ms = config.shutdown_drain_timeout.as_millis() as u64,
+                    "shutdown drain deadline expired; aborting remaining connections"
+                );
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+            }
+            break;
+        }
+        match tokio::time::timeout(remaining, connections.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                drained_cleanly = false;
+                warn!(
+                    remaining_connections = connections.len(),
+                    timeout_ms = config.shutdown_drain_timeout.as_millis() as u64,
+                    "shutdown drain deadline expired; aborting remaining connections"
+                );
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                break;
+            }
+        }
     }
+
+    if let Some(mut task) = sweep_task {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(remaining.max(Duration::from_millis(50)), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     drop(drain_tx);
-    let _ = drain_rx.recv().await;
-    info!("ws-relay drained cleanly");
+    let remaining = drain_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        if !drain_rx.is_closed() {
+            drained_cleanly = false;
+            warn!(
+                timeout_ms = config.shutdown_drain_timeout.as_millis() as u64,
+                "shutdown drain deadline expired with detached tasks still active"
+            );
+        }
+    } else if tokio::time::timeout(remaining, drain_rx.recv())
+        .await
+        .is_err()
+    {
+        drained_cleanly = false;
+        warn!(
+            timeout_ms = config.shutdown_drain_timeout.as_millis() as u64,
+            "shutdown drain deadline expired while waiting for detached tasks"
+        );
+    }
+
+    if drained_cleanly {
+        info!("ws-relay drained cleanly");
+    } else {
+        info!("ws-relay shutdown completed after drain timeout");
+    }
     Ok(())
 }

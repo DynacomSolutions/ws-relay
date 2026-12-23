@@ -42,6 +42,13 @@ Every CLI flag also accepts an environment variable:
 | `--max-recorded-frames` | `WS_RELAY_MAX_RECORDED_FRAMES` | `256` | Maximum recorded subscribe frames per WebSocket |
 | `--max-buffer-frames` | `WS_RELAY_MAX_BUFFER_FRAMES` | `256` | Maximum client frames buffered during handover |
 | `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover (1 MiB) |
+| `--max-http-retry-body-bytes` | `WS_RELAY_MAX_HTTP_RETRY_BODY_BYTES` | `1048576` | Maximum bytes buffered per idempotent HTTP request for retries (1 MiB) |
+| `--max-total-http-retry-body-bytes` | `WS_RELAY_MAX_TOTAL_HTTP_RETRY_BODY_BYTES` | `8388608` | Shared global byte budget across all concurrent HTTP retry-body buffers (8 MiB) |
+| `--max-connections` | `WS_RELAY_MAX_CONNECTIONS` | `2048` | Maximum concurrent downstream TCP connections accepted by the relay |
+| `--http-header-read-timeout-ms` | `WS_RELAY_HTTP_HEADER_READ_TIMEOUT_MS` | `15000` | Timeout in milliseconds for reading HTTP/1 request headers |
+| `--http-max-buf-bytes` | `WS_RELAY_HTTP_MAX_BUF_BYTES` | `32768` | Maximum HTTP/1 read buffer size in bytes per connection (minimum 8192) |
+| `--http-body-read-timeout-ms` | `WS_RELAY_HTTP_BODY_READ_TIMEOUT_MS` | `15000` | Timeout in milliseconds for reading buffered HTTP request and response bodies |
+| `--shutdown-drain-timeout-ms` | `WS_RELAY_SHUTDOWN_DRAIN_TIMEOUT_MS` | `10000` | Maximum time in milliseconds to drain active connections on SIGTERM before aborting them |
 | `--reconnect-initial-ms` | `WS_RELAY_RECONNECT_INITIAL_MS` | `25` | Initial reconnect backoff in milliseconds |
 | `--reconnect-max-ms` | `WS_RELAY_RECONNECT_MAX_MS` | `500` | Maximum reconnect backoff in milliseconds |
 | `--reconnect-timeout-ms` | `WS_RELAY_RECONNECT_TIMEOUT_MS` | `30000` | Maximum time to reconnect before closing downstream |
