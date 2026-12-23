@@ -281,6 +281,8 @@ async fn orphaned_inflight_rpc_request_closes_client_with_1012_and_increments_me
         "effect-stream:orchestration.subscribeThread",
         "--reconnect-initial-ms",
         "20",
+        "--reconnect-stable-ms",
+        "50",
         "--reconnect-timeout-ms",
         "5000",
     ]))
@@ -394,6 +396,8 @@ async fn gap_buffered_rpc_request_is_not_orphaned_and_hands_over_seamlessly() {
         "effect-stream:orchestration.subscribeThread",
         "--reconnect-initial-ms",
         "20",
+        "--reconnect-stable-ms",
+        "50",
         "--reconnect-timeout-ms",
         "5000",
     ]))
@@ -467,7 +471,16 @@ async fn gap_buffered_rpc_request_is_not_orphaned_and_hands_over_seamlessly() {
         cmd_during_gap
     );
 
-    let metrics = get_metrics_text(front_addr).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let metrics = loop {
+        let m = get_metrics_text(front_addr).await;
+        if m.contains("ws_relay_seamless_handovers_total 1")
+            || tokio::time::Instant::now() >= deadline
+        {
+            break m;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
     assert!(
         metrics.contains("ws_relay_orphaned_requests_total 0"),
         "expected ws_relay_orphaned_requests_total 0:\n{metrics}"
@@ -475,6 +488,391 @@ async fn gap_buffered_rpc_request_is_not_orphaned_and_hands_over_seamlessly() {
     assert!(
         metrics.contains("ws_relay_seamless_handovers_total 1"),
         "expected ws_relay_seamless_handovers_total 1:\n{metrics}"
+    );
+
+    let _ = client.close(None).await;
+    done.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_replay_timeout_marks_rpc_request_orphaned_and_closes_client_with_1012() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--max-buffer-bytes",
+        "33554432",
+        "--ws-connect-timeout-ms",
+        "400",
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (done, rx) = watch::channel(false);
+    let task = tokio::spawn(serve(cfg, front, rx));
+
+    let (client, backend) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+        async { tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await }
+    );
+    let (mut client, _) = client.unwrap();
+    let mut backend = backend.unwrap();
+
+    // Trigger handover via 1012.
+    backend
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "rolling restart".into(),
+        })))
+        .await
+        .unwrap();
+
+    // Accept TCP for the second upstream, hold handshake while client buffers enough RPC Request
+    // payload to fill the kernel TCP send buffer so replay_and_flush stalls and hits timeout_at.
+    let (sock2, _) = tokio::time::timeout(Duration::from_secs(2), back_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let pad = "p".repeat(900_000);
+    for i in 0..16 {
+        client
+            .send(Message::Text(
+                format!(r#"{{"_tag":"Request","id":"r{i}","tag":"cmd","payload":"{pad}"}}"#).into(),
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send(Message::Ping(Bytes::from_static(b"sync")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Pong(_)
+    ));
+
+    // Complete handshake on sock2, then deliberately never read so replay_and_flush stalls until
+    // ws_connect_timeout_ms cancels it mid-send.
+    let _stalled_backend2 = tokio_tungstenite::accept_async(sock2).await.unwrap();
+
+    // Client MUST receive Close(1012) because the in-progress RPC request was tracked before send.
+    let close_msg = tokio::time::timeout(Duration::from_secs(3), client.next())
+        .await
+        .expect("client should receive Close(1012) on stalled replay timeout")
+        .expect("client stream open")
+        .expect("valid close frame");
+    match close_msg {
+        Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Restart),
+        other => panic!("expected Close(1012) on stalled replay timeout, got {other:?}"),
+    }
+
+    let metrics = get_metrics_text(front_addr).await;
+    assert!(
+        !metrics.contains("ws_relay_orphaned_requests_total 0\n"),
+        "expected ws_relay_orphaned_requests_total >= 1 after stalled replay timeout:\n{metrics}"
+    );
+
+    done.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn in_flight_request_count_and_byte_caps_close_client_with_1008() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    // 1. Count cap: max 2 in-flight requests.
+    {
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back_addr = back_listener.local_addr().unwrap();
+
+        let cfg = RuntimeConfig::from_config(&Config::parse_from([
+            "ws-relay",
+            "--listen",
+            &front_addr.to_string(),
+            "--upstream",
+            &format!("http://{back_addr}"),
+            "--max-inflight-requests",
+            "2",
+            "--max-inflight-request-bytes",
+            "4096",
+        ]))
+        .unwrap();
+        let (done, rx) = watch::channel(false);
+        let task = tokio::spawn(serve(cfg, front, rx));
+
+        let (client, backend) = tokio::join!(
+            tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+            async {
+                tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await
+            }
+        );
+        let (mut client, _) = client.unwrap();
+        let mut backend = backend.unwrap();
+
+        let r1 = Message::Text(r#"{"_tag":"Request","id":"c1","tag":"cmd"}"#.into());
+        let r2 = Message::Text(r#"{"_tag":"Request","id":"c2","tag":"cmd"}"#.into());
+        let r3 = Message::Text(r#"{"_tag":"Request","id":"c3","tag":"cmd"}"#.into());
+
+        client.send(r1.clone()).await.unwrap();
+        assert_eq!(backend.next().await.unwrap().unwrap(), r1);
+        client.send(r2.clone()).await.unwrap();
+        assert_eq!(backend.next().await.unwrap().unwrap(), r2);
+
+        // 3rd unanswered request exceeds count limit of 2 -> relay closes client with 1008.
+        client.send(r3).await.unwrap();
+        let close_msg = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .expect("client should receive Close(1008)")
+            .expect("client stream open")
+            .expect("valid close frame");
+        match close_msg {
+            Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Policy),
+            other => panic!("expected Close(1008) on count limit overflow, got {other:?}"),
+        }
+
+        // Upstream should receive Close (not r3), and active_websockets should return to 0.
+        let up_next = tokio::time::timeout(Duration::from_secs(2), backend.next())
+            .await
+            .expect("upstream should observe close");
+        assert!(
+            matches!(up_next, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "upstream must not receive excess request r3, got {up_next:?}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let metrics = loop {
+            let m = get_metrics_text(front_addr).await;
+            if m.contains("ws_relay_active_websockets 0") || tokio::time::Instant::now() >= deadline
+            {
+                break m;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert!(
+            metrics.contains("ws_relay_active_websockets 0"),
+            "session state should be dropped after 1008 close:\n{metrics}"
+        );
+
+        done.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    // 2. Byte cap: max 16 bytes of in-flight request IDs.
+    {
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back_addr = back_listener.local_addr().unwrap();
+
+        let cfg = RuntimeConfig::from_config(&Config::parse_from([
+            "ws-relay",
+            "--listen",
+            &front_addr.to_string(),
+            "--upstream",
+            &format!("http://{back_addr}"),
+            "--max-inflight-requests",
+            "100",
+            "--max-inflight-request-bytes",
+            "16",
+        ]))
+        .unwrap();
+        let (done, rx) = watch::channel(false);
+        let task = tokio::spawn(serve(cfg, front, rx));
+
+        let (client, backend) = tokio::join!(
+            tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+            async {
+                tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await
+            }
+        );
+        let (mut client, _) = client.unwrap();
+        let mut backend = backend.unwrap();
+
+        let b1 = Message::Text(r#"{"_tag":"Request","id":"0123456789","tag":"cmd"}"#.into()); // 10 bytes
+        let b2 = Message::Text(r#"{"_tag":"Request","id":"abcdefghij","tag":"cmd"}"#.into()); // +10 = 20 > 16
+
+        client.send(b1.clone()).await.unwrap();
+        assert_eq!(backend.next().await.unwrap().unwrap(), b1);
+
+        client.send(b2).await.unwrap();
+        let close_msg = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .expect("client should receive Close(1008)")
+            .expect("client stream open")
+            .expect("valid close frame");
+        match close_msg {
+            Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Policy),
+            other => panic!("expected Close(1008) on byte limit overflow, got {other:?}"),
+        }
+
+        let up_next = tokio::time::timeout(Duration::from_secs(2), backend.next())
+            .await
+            .expect("upstream should observe close");
+        assert!(
+            matches!(up_next, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "upstream must not receive excess request b2, got {up_next:?}"
+        );
+
+        done.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gap_buffered_request_and_interrupt_does_not_trigger_false_1012_on_next_handover() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--record-match",
+        "effect-stream:orchestration.subscribeThread",
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-stable-ms",
+        "50",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (done, rx) = watch::channel(false);
+    let task = tokio::spawn(serve(cfg, front, rx));
+
+    let (client, backend) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+        async { tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await }
+    );
+    let (mut client, _) = client.unwrap();
+    let mut backend1 = backend.unwrap();
+
+    // First handover via 1012.
+    backend1
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "restart 1".into(),
+        })))
+        .await
+        .unwrap();
+
+    let (sock2, _) = tokio::time::timeout(Duration::from_secs(2), back_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Buffer both Request and its Interrupt during the disconnect gap.
+    let req = Message::Text(r#"{"_tag":"Request","id":"gap-cancel","tag":"cmd"}"#.into());
+    let intr = Message::Text(r#"{"_tag":"Interrupt","requestId":"gap-cancel"}"#.into());
+    client.send(req.clone()).await.unwrap();
+    client.send(intr.clone()).await.unwrap();
+    client
+        .send(Message::Ping(Bytes::from_static(b"sync")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Pong(_)
+    ));
+
+    let mut backend2 = tokio_tungstenite::accept_async(sock2).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), backend2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        req
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), backend2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        intr
+    );
+
+    // Second handover via 1012: because Interrupt was processed during flush, "gap-cancel" must
+    // NOT be considered orphaned and downstream must stay open seamlessly.
+    backend2
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "restart 2".into(),
+        })))
+        .await
+        .unwrap();
+
+    let (sock3, _) = tokio::time::timeout(Duration::from_secs(2), back_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut backend3 = tokio_tungstenite::accept_async(sock3).await.unwrap();
+
+    let after = Message::Text(r#"{"_tag":"Request","id":"after-ok","tag":"cmd"}"#.into());
+    client.send(after.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), backend3.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        after
+    );
+
+    let metrics = get_metrics_text(front_addr).await;
+    assert!(
+        metrics.contains("ws_relay_orphaned_requests_total 0"),
+        "expected no false orphaned request on second handover:\n{metrics}"
     );
 
     let _ = client.close(None).await;

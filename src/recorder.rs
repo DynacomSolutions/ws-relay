@@ -233,6 +233,31 @@ pub enum ObserveOutcome {
     Ignored,
 }
 
+/// Error returned when a client exceeds the configured in-flight RPC request count or byte limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InFlightLimitExceeded {
+    Count { limit: usize },
+    Bytes { limit: usize },
+}
+
+impl std::fmt::Display for InFlightLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Count { limit } => {
+                write!(f, "in-flight RPC request count exceeded limit ({limit})")
+            }
+            Self::Bytes { limit } => {
+                write!(f, "in-flight RPC request ID bytes exceeded limit ({limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InFlightLimitExceeded {}
+
+const DEFAULT_MAX_IN_FLIGHT_REQUESTS: usize = 1024;
+const DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES: usize = 262_144;
+
 #[derive(Debug, Clone)]
 struct RecordedEntry {
     key: Option<String>,
@@ -251,6 +276,9 @@ pub struct FrameRecorder {
     max_recorded_bytes: usize,
     total_recorded_bytes: usize,
     entries: Vec<RecordedEntry>,
+    max_in_flight_requests: usize,
+    max_in_flight_request_bytes: usize,
+    total_in_flight_request_bytes: usize,
     in_flight_requests: BTreeSet<String>,
 }
 
@@ -287,35 +315,143 @@ impl FrameRecorder {
             max_recorded_bytes,
             total_recorded_bytes: 0,
             entries: Vec::new(),
+            max_in_flight_requests: DEFAULT_MAX_IN_FLIGHT_REQUESTS,
+            max_in_flight_request_bytes: DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
+            total_in_flight_request_bytes: 0,
             in_flight_requests: BTreeSet::new(),
         }
     }
 
-    /// Records non-subscription Effect RPC `Request` IDs after the frame has been accepted by
-    /// the upstream socket so any in-flight request without a matching `Exit` can be detected on
-    /// handover.
-    pub fn track_sent_request(&mut self, msg: &Message) {
-        let ids = extract_effect_rpc_request_ids(msg, self.effect_streams);
-        for id in ids {
-            if self.effect_streams
-                && self
-                    .entries
-                    .iter()
-                    .any(|entry| entry.key.as_deref() == Some(id.as_str()))
-            {
-                continue;
-            }
-            self.in_flight_requests.insert(id);
+    pub fn with_in_flight_limits(mut self, max_requests: usize, max_bytes: usize) -> Self {
+        self.max_in_flight_requests = max_requests.max(1);
+        self.max_in_flight_request_bytes = max_bytes.max(1);
+        self
+    }
+
+    fn is_recorded_effect_stream_id(&self, id: &str) -> bool {
+        self.effect_streams
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.key.as_deref() == Some(id))
+    }
+
+    fn insert_in_flight(&mut self, id: String) -> Result<bool, InFlightLimitExceeded> {
+        if self.in_flight_requests.contains(&id) {
+            return Ok(false);
         }
+        if self.in_flight_requests.len() >= self.max_in_flight_requests {
+            return Err(InFlightLimitExceeded::Count {
+                limit: self.max_in_flight_requests,
+            });
+        }
+        let id_bytes = id.len();
+        if self.total_in_flight_request_bytes.saturating_add(id_bytes)
+            > self.max_in_flight_request_bytes
+        {
+            return Err(InFlightLimitExceeded::Bytes {
+                limit: self.max_in_flight_request_bytes,
+            });
+        }
+        self.total_in_flight_request_bytes += id_bytes;
+        self.in_flight_requests.insert(id);
+        Ok(true)
+    }
+
+    fn remove_in_flight(&mut self, id: &str) {
+        if self.in_flight_requests.remove(id) {
+            self.total_in_flight_request_bytes =
+                self.total_in_flight_request_bytes.saturating_sub(id.len());
+        }
+    }
+
+    /// Checks whether tracking `msg` would exceed the configured in-flight request count or byte
+    /// limits, without mutating recorder state.
+    pub fn check_in_flight_limit(&self, msg: &Message) -> Result<(), InFlightLimitExceeded> {
+        let events = extract_effect_rpc_events(msg, self.effect_streams);
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut count = self.in_flight_requests.len();
+        let mut bytes = self.total_in_flight_request_bytes;
+        let mut added = BTreeSet::<&str>::new();
+        let mut removed = BTreeSet::<&str>::new();
+
+        for event in &events {
+            match event {
+                RpcClientEvent::Request(id) => {
+                    let id_str = id.as_str();
+                    if self.is_recorded_effect_stream_id(id_str) {
+                        continue;
+                    }
+                    let already_present = added.contains(id_str)
+                        || (self.in_flight_requests.contains(id_str) && !removed.contains(id_str));
+                    if already_present {
+                        continue;
+                    }
+                    if count >= self.max_in_flight_requests {
+                        return Err(InFlightLimitExceeded::Count {
+                            limit: self.max_in_flight_requests,
+                        });
+                    }
+                    if bytes.saturating_add(id_str.len()) > self.max_in_flight_request_bytes {
+                        return Err(InFlightLimitExceeded::Bytes {
+                            limit: self.max_in_flight_request_bytes,
+                        });
+                    }
+                    count += 1;
+                    bytes += id_str.len();
+                    removed.remove(id_str);
+                    added.insert(id_str);
+                }
+                RpcClientEvent::Interrupt(id) => {
+                    let id_str = id.as_str();
+                    let was_present = added.remove(id_str)
+                        || (self.in_flight_requests.contains(id_str) && removed.insert(id_str));
+                    if was_present {
+                        count = count.saturating_sub(1);
+                        bytes = bytes.saturating_sub(id_str.len());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates in-flight tracking for a client RPC frame (`Request` adds, `Interrupt` clears).
+    /// Returns `Ok(true)` if the frame carried at least one non-subscription `Request`.
+    pub fn track_sent_request(&mut self, msg: &Message) -> Result<bool, InFlightLimitExceeded> {
+        let events = extract_effect_rpc_events(msg, self.effect_streams);
+        let mut had_request = false;
+        for event in events {
+            match event {
+                RpcClientEvent::Request(id) => {
+                    if self.is_recorded_effect_stream_id(&id) {
+                        continue;
+                    }
+                    self.insert_in_flight(id)?;
+                    had_request = true;
+                }
+                RpcClientEvent::Interrupt(id) => {
+                    self.remove_in_flight(&id);
+                }
+            }
+        }
+        Ok(had_request)
     }
 
     pub fn in_flight_request_count(&self) -> usize {
         self.in_flight_requests.len()
     }
 
+    pub fn in_flight_request_bytes(&self) -> usize {
+        self.total_in_flight_request_bytes
+    }
+
     /// Drains and returns all in-flight non-subscription RPC request IDs that have not received an
     /// `Exit` frame before an upstream disconnect.
     pub fn take_orphaned_requests(&mut self) -> Vec<String> {
+        self.total_in_flight_request_bytes = 0;
         std::mem::take(&mut self.in_flight_requests)
             .into_iter()
             .collect()
@@ -347,7 +483,7 @@ impl FrameRecorder {
                 if value.get("_tag").and_then(Value::as_str) == Some("Interrupt")
                     && let Some(id) = value.get("requestId").and_then(Value::as_str)
                 {
-                    self.in_flight_requests.remove(id);
+                    self.remove_in_flight(id);
                 }
             }
             _ => {}
@@ -395,7 +531,7 @@ impl FrameRecorder {
     fn observe_rpc(&mut self, frame: &Value) {
         if frame.get("_tag").and_then(Value::as_str) == Some("Exit") {
             if let Some(id) = frame.get("requestId").and_then(Value::as_str) {
-                self.in_flight_requests.remove(id);
+                self.remove_in_flight(id);
                 if self.effect_streams {
                     self.retain_entries(|entry| entry.key.as_deref() != Some(id));
                 }
@@ -528,7 +664,7 @@ impl FrameRecorder {
                 return ObserveOutcome::Ignored;
             }
             if let Some(ref k) = key {
-                self.in_flight_requests.remove(k);
+                self.remove_in_flight(k);
                 self.retain_entries(|entry| entry.key.as_deref() != Some(k.as_str()));
             } else {
                 self.retain_entries(|entry| entry.message != *msg);
@@ -652,49 +788,65 @@ impl FrameBuffer {
     }
 }
 
-fn extract_effect_rpc_request_ids(msg: &Message, effect_streams: bool) -> Vec<String> {
+enum RpcClientEvent {
+    Request(String),
+    Interrupt(String),
+}
+
+fn extract_effect_rpc_events(msg: &Message, effect_streams: bool) -> Vec<RpcClientEvent> {
     let Message::Text(text) = msg else {
         return Vec::new();
     };
-    if !text.contains("\"_tag\"") || !text.contains("\"Request\"") {
+    if !text.contains("\"_tag\"")
+        || (!text.contains("\"Request\"") && !text.contains("\"Interrupt\""))
+    {
         return Vec::new();
     }
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    collect_effect_rpc_request_ids(&value, effect_streams, &mut out);
+    collect_effect_rpc_events(&value, effect_streams, &mut out);
     out
 }
 
-fn collect_effect_rpc_request_ids(value: &Value, effect_streams: bool, out: &mut Vec<String>) {
+fn collect_effect_rpc_events(value: &Value, effect_streams: bool, out: &mut Vec<RpcClientEvent>) {
     match value {
         Value::Array(batch) => {
             for item in batch {
-                collect_effect_rpc_request_ids(item, effect_streams, out);
+                collect_effect_rpc_events(item, effect_streams, out);
             }
         }
-        Value::Object(_) => {
-            if value.get("_tag").and_then(Value::as_str) != Some("Request") {
-                return;
-            }
-            let Some(id) = value
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            else {
-                return;
-            };
-            if !effect_streams
-                && value
-                    .get("tag")
+        Value::Object(_) => match value.get("_tag").and_then(Value::as_str) {
+            Some("Request") => {
+                let Some(id) = value
+                    .get("id")
                     .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-            {
-                return;
+                    .filter(|id| !id.is_empty())
+                else {
+                    return;
+                };
+                if !effect_streams
+                    && value
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    return;
+                }
+                out.push(RpcClientEvent::Request(id.to_string()));
             }
-            out.push(id.to_string());
-        }
+            Some("Interrupt") => {
+                if let Some(id) = value
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    out.push(RpcClientEvent::Interrupt(id.to_string()));
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -907,12 +1059,12 @@ mod tests {
 
         // Recorded subscriptions are replayable and never tracked as in-flight non-subscriptions.
         assert_eq!(recorder.observe(&sub), ObserveOutcome::Recorded);
-        recorder.track_sent_request(&sub);
+        assert_eq!(recorder.track_sent_request(&sub), Ok(false));
         assert_eq!(recorder.in_flight_request_count(), 0);
 
         for cmd in [&cmd_done, &cmd_interrupted, &cmd_orphaned] {
             assert_eq!(recorder.observe(cmd), ObserveOutcome::Ignored);
-            recorder.track_sent_request(cmd);
+            assert_eq!(recorder.track_sent_request(cmd), Ok(true));
         }
         assert_eq!(recorder.in_flight_request_count(), 3);
 
@@ -932,15 +1084,114 @@ mod tests {
         // Handover detects only cmd-3 as orphaned.
         assert_eq!(recorder.take_orphaned_requests(), vec!["cmd-3".to_string()]);
         assert_eq!(recorder.in_flight_request_count(), 0);
+        assert_eq!(recorder.in_flight_request_bytes(), 0);
 
         // Non-effect-stream mode still tracks explicit Effect RPC Requests with `tag`.
         let mut generic = FrameRecorder::new(vec![], vec![], None, 16, 4096);
         assert_eq!(generic.observe(&cmd_orphaned), ObserveOutcome::Ignored);
-        generic.track_sent_request(&cmd_orphaned);
+        assert_eq!(generic.track_sent_request(&cmd_orphaned), Ok(true));
         assert_eq!(generic.in_flight_request_count(), 1);
         generic.observe_upstream(&Message::Text(
             r#"{"_tag":"Exit","requestId":"cmd-3","exit":{"_tag":"Success","value":null}}"#.into(),
         ));
         assert_eq!(generic.in_flight_request_count(), 0);
+        assert_eq!(generic.in_flight_request_bytes(), 0);
+    }
+
+    #[test]
+    fn in_flight_request_limits_enforce_count_and_byte_caps() {
+        let mut by_count =
+            FrameRecorder::new(vec![], vec![], None, 16, 4096).with_in_flight_limits(2, 1024);
+        let r1 = Message::Text(r#"{"_tag":"Request","id":"a1","tag":"cmd"}"#.into());
+        let r2 = Message::Text(r#"{"_tag":"Request","id":"a2","tag":"cmd"}"#.into());
+        let r3 = Message::Text(r#"{"_tag":"Request","id":"a3","tag":"cmd"}"#.into());
+
+        assert_eq!(by_count.check_in_flight_limit(&r1), Ok(()));
+        assert_eq!(by_count.track_sent_request(&r1), Ok(true));
+        assert_eq!(by_count.check_in_flight_limit(&r2), Ok(()));
+        assert_eq!(by_count.track_sent_request(&r2), Ok(true));
+        assert_eq!(by_count.in_flight_request_count(), 2);
+        assert_eq!(by_count.in_flight_request_bytes(), 4);
+
+        // Third distinct request exceeds count cap (2).
+        assert_eq!(
+            by_count.check_in_flight_limit(&r3),
+            Err(InFlightLimitExceeded::Count { limit: 2 })
+        );
+        assert_eq!(
+            by_count.track_sent_request(&r3),
+            Err(InFlightLimitExceeded::Count { limit: 2 })
+        );
+        assert_eq!(by_count.in_flight_request_count(), 2);
+
+        // Duplicate ID does not exceed cap.
+        assert_eq!(by_count.check_in_flight_limit(&r1), Ok(()));
+        assert_eq!(by_count.track_sent_request(&r1), Ok(true));
+
+        // Exit frees a slot and bytes.
+        by_count.observe_upstream(&Message::Text(
+            r#"{"_tag":"Exit","requestId":"a1","exit":{"_tag":"Success","value":null}}"#.into(),
+        ));
+        assert_eq!(by_count.in_flight_request_count(), 1);
+        assert_eq!(by_count.in_flight_request_bytes(), 2);
+        assert_eq!(by_count.check_in_flight_limit(&r3), Ok(()));
+        assert_eq!(by_count.track_sent_request(&r3), Ok(true));
+
+        // Byte cap enforcement.
+        let mut by_bytes =
+            FrameRecorder::new(vec![], vec![], None, 16, 4096).with_in_flight_limits(100, 10);
+        let b1 = Message::Text(r#"{"_tag":"Request","id":"123456","tag":"cmd"}"#.into()); // 6 bytes
+        let b2 = Message::Text(r#"{"_tag":"Request","id":"abcdef","tag":"cmd"}"#.into()); // 6 bytes -> 12 > 10
+        assert_eq!(by_bytes.check_in_flight_limit(&b1), Ok(()));
+        assert_eq!(by_bytes.track_sent_request(&b1), Ok(true));
+        assert_eq!(by_bytes.in_flight_request_bytes(), 6);
+        assert_eq!(
+            by_bytes.check_in_flight_limit(&b2),
+            Err(InFlightLimitExceeded::Bytes { limit: 10 })
+        );
+        assert_eq!(
+            by_bytes.track_sent_request(&b2),
+            Err(InFlightLimitExceeded::Bytes { limit: 10 })
+        );
+        // Interrupt frees the 6 bytes so b2 now fits.
+        let int_b1 = Message::Text(r#"{"_tag":"Interrupt","requestId":"123456"}"#.into());
+        assert_eq!(by_bytes.track_sent_request(&int_b1), Ok(false));
+        assert_eq!(by_bytes.in_flight_request_bytes(), 0);
+        assert_eq!(by_bytes.track_sent_request(&b2), Ok(true));
+        assert_eq!(by_bytes.in_flight_request_bytes(), 6);
+    }
+
+    #[test]
+    fn gap_buffered_request_and_interrupt_clears_in_flight_during_flush() {
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:sub").unwrap()],
+            vec![],
+            None,
+            16,
+            4096,
+        );
+        let req = Message::Text(r#"{"_tag":"Request","id":"gap-1","tag":"cmd"}"#.into());
+        let intr = Message::Text(r#"{"_tag":"Interrupt","requestId":"gap-1"}"#.into());
+
+        // During disconnect gap, observe runs on both frames before either is sent.
+        assert_eq!(recorder.observe(&req), ObserveOutcome::Ignored);
+        assert_eq!(recorder.observe(&intr), ObserveOutcome::Ignored);
+        assert_eq!(recorder.in_flight_request_count(), 0);
+
+        // During flush, Request is tracked and Interrupt clears it.
+        assert_eq!(recorder.track_sent_request(&req), Ok(true));
+        assert_eq!(recorder.in_flight_request_count(), 1);
+        assert_eq!(recorder.track_sent_request(&intr), Ok(false));
+        assert_eq!(recorder.in_flight_request_count(), 0);
+        assert_eq!(recorder.in_flight_request_bytes(), 0);
+
+        // Also works when Request and Interrupt arrive in a single JSON batch frame.
+        let batch = Message::Text(
+            r#"[{"_tag":"Request","id":"gap-2","tag":"cmd"},{"_tag":"Interrupt","requestId":"gap-2"}]"#
+                .into(),
+        );
+        assert_eq!(recorder.track_sent_request(&batch), Ok(true));
+        assert_eq!(recorder.in_flight_request_count(), 0);
+        assert_eq!(recorder.in_flight_request_bytes(), 0);
     }
 }

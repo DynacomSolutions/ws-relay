@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -28,7 +29,7 @@ use tracing::{debug, info, warn};
 use crate::config::{RuntimeConfig, WsTicketMintConfig};
 use crate::http_proxy::{RemintError, remint_ws_ticket_once};
 use crate::metrics::Metrics;
-use crate::recorder::{FrameBuffer, FrameRecorder, ObserveOutcome};
+use crate::recorder::{FrameBuffer, FrameRecorder, InFlightLimitExceeded, ObserveOutcome};
 use crate::ticket_store::{TicketLease, WsTicketStore, extract_query_param, replace_query_param};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -751,6 +752,10 @@ async fn run_relay_session(
         config.record_key_field.as_deref(),
         config.max_recorded_frames,
         config.max_recorded_bytes,
+    )
+    .with_in_flight_limits(
+        config.max_inflight_requests,
+        config.max_inflight_request_bytes,
     );
     let mut buffer = FrameBuffer::new(config.max_buffer_frames, config.max_buffer_bytes);
     let mut backoff = ReconnectBackoff::new(
@@ -759,10 +764,23 @@ async fn run_relay_session(
         config.reconnect_stable,
     );
     let mut connected_at = Instant::now();
+    let mut pending_handover_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
         let needs_reconnect = loop {
             tokio::select! {
+                _ = async {
+                    if let Some(sleep) = pending_handover_sleep.as_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    pending_handover_sleep = None;
+                    metrics
+                        .seamless_handovers_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         let _ = downstream.send(Message::Close(Some(CloseFrame {
@@ -789,6 +807,23 @@ async fn run_relay_session(
                         }
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
                             let outcome = recorder.observe(&msg);
+                            if outcome == ObserveOutcome::Ignored
+                                && let Err(err) = recorder.check_in_flight_limit(&msg)
+                            {
+                                warn!(
+                                    error = %err,
+                                    upstream = %spec.redacted_uri(),
+                                    "downstream exceeded in-flight RPC request limit; closing with 1008"
+                                );
+                                let _ = downstream
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: "in-flight request limit exceeded".into(),
+                                    })))
+                                    .await;
+                                let _ = upstream.close(None).await;
+                                return;
+                            }
                             if let Err(err) = upstream.send(msg.clone()).await {
                                 debug!(error = %err, "upstream send failed; starting handover");
                                 if let Some(pong) = config.match_app_ping(&msg) {
@@ -806,8 +841,22 @@ async fn run_relay_session(
                                 }
                                 break true;
                             }
-                            if outcome == ObserveOutcome::Ignored {
-                                recorder.track_sent_request(&msg);
+                            if outcome == ObserveOutcome::Ignored
+                                && let Err(err) = recorder.track_sent_request(&msg)
+                            {
+                                warn!(
+                                    error = %err,
+                                    upstream = %spec.redacted_uri(),
+                                    "downstream exceeded in-flight RPC request limit; closing with 1008"
+                                );
+                                let _ = downstream
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: "in-flight request limit exceeded".into(),
+                                    })))
+                                    .await;
+                                let _ = upstream.close(None).await;
+                                return;
                             }
                         }
                         Some(Err(err)) if is_message_too_long(&err) => {
@@ -884,6 +933,9 @@ async fn run_relay_session(
             return;
         }
 
+        // Disconnecting before `reconnect_stable` cancels the pending seamless handover credit.
+        let _ = pending_handover_sleep.take();
+
         if close_if_orphaned_requests(&mut downstream, &mut recorder, &metrics, &spec).await {
             return;
         }
@@ -905,6 +957,16 @@ async fn run_relay_session(
             ReconnectOutcome::Reconnected(new_upstream) => {
                 upstream = *new_upstream;
                 connected_at = Instant::now();
+                if config.reconnect_stable.is_zero() {
+                    metrics
+                        .seamless_handovers_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    pending_handover_sleep = None;
+                } else {
+                    pending_handover_sleep = Some(Box::pin(tokio::time::sleep_until(
+                        connected_at + config.reconnect_stable,
+                    )));
+                }
             }
             ReconnectOutcome::DownstreamClosed => {
                 return;
@@ -1060,13 +1122,25 @@ async fn reconnect_upstream(
                 match replay_result {
                     Ok(Ok(())) => {
                         backoff.on_reconnected();
-                        metrics
-                            .seamless_handovers_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        info!(upstream = %spec.redacted_uri(), "upstream websocket handover succeeded");
+                        info!(upstream = %spec.redacted_uri(), "upstream websocket handover reconnected");
                         return ReconnectOutcome::Reconnected(Box::new(new_upstream));
                     }
-                    Ok(Err(err)) => {
+                    Ok(Err(ReplayFlushError::InFlightLimitExceeded(err))) => {
+                        warn!(
+                            error = %err,
+                            upstream = %spec.redacted_uri(),
+                            "downstream exceeded in-flight RPC request limit during replay; closing with 1008"
+                        );
+                        let _ = downstream
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Policy,
+                                reason: "in-flight request limit exceeded".into(),
+                            })))
+                            .await;
+                        let _ = new_upstream.close(None).await;
+                        return ReconnectOutcome::DownstreamClosed;
+                    }
+                    Ok(Err(ReplayFlushError::Upstream(err))) => {
                         debug!(error = %err, upstream = %spec.redacted_uri(), "replay or flush failed on fresh upstream; retrying");
                         if close_if_orphaned_requests(downstream, recorder, metrics, spec).await {
                             return ReconnectOutcome::DownstreamClosed;
@@ -1174,20 +1248,35 @@ async fn handle_downstream_during_handover(
     }
 }
 
+enum ReplayFlushError {
+    Upstream(tungstenite::Error),
+    InFlightLimitExceeded(InFlightLimitExceeded),
+}
+
 async fn replay_and_flush(
     upstream: &mut UpstreamWs,
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
-) -> Result<(), tungstenite::Error> {
+) -> Result<(), ReplayFlushError> {
     for frame in recorder.replay_frames() {
-        upstream.send(frame).await?;
+        upstream
+            .send(frame)
+            .await
+            .map_err(ReplayFlushError::Upstream)?;
     }
     while let Some(frame) = buffer.pop_front() {
+        // Track non-subscription RPC requests BEFORE `send().await` so if `timeout_at` cancels
+        // an in-progress write (which may have partially delivered bytes), the request is counted
+        // as orphaned and closes downstream with 1012 instead of being silently dropped.
+        let tracked_request = recorder
+            .track_sent_request(&frame)
+            .map_err(ReplayFlushError::InFlightLimitExceeded)?;
         if let Err(err) = upstream.send(frame.clone()).await {
-            buffer.push_front(frame);
-            return Err(err);
+            if !tracked_request {
+                buffer.push_front(frame);
+            }
+            return Err(ReplayFlushError::Upstream(err));
         }
-        recorder.track_sent_request(&frame);
     }
     Ok(())
 }

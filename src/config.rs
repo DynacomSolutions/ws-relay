@@ -67,8 +67,20 @@ pub struct Config {
     pub max_ws_message_bytes: usize,
 
     /// Maximum single WebSocket frame size in bytes enforced on both downstream and upstream sockets.
-    #[arg(long, env = "WS_RELAY_MAX_WS_FRAME_BYTES", default_value_t = 1_048_576)]
+    #[arg(long, env = "WS_RELAY_MAX_WS_FRAME_BYTES", default_value_t = 4_194_304)]
     pub max_ws_frame_bytes: usize,
+
+    /// Maximum number of in-flight non-subscription RPC requests tracked per WebSocket connection.
+    #[arg(long, env = "WS_RELAY_MAX_INFLIGHT_REQUESTS", default_value_t = 1024)]
+    pub max_inflight_requests: usize,
+
+    /// Maximum total bytes of in-flight non-subscription RPC request IDs tracked per WebSocket connection.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_INFLIGHT_REQUEST_BYTES",
+        default_value_t = 262_144
+    )]
+    pub max_inflight_request_bytes: usize,
 
     /// Maximum bytes buffered for idempotent HTTP request retries.
     /// Larger idempotent requests bypass buffering and stream directly to upstream.
@@ -333,6 +345,8 @@ pub struct RuntimeConfig {
     pub max_buffer_bytes: usize,
     pub max_ws_message_bytes: usize,
     pub max_ws_frame_bytes: usize,
+    pub max_inflight_requests: usize,
+    pub max_inflight_request_bytes: usize,
     pub max_http_retry_body_bytes: usize,
     pub reconnect_initial: Duration,
     pub reconnect_max: Duration,
@@ -360,6 +374,8 @@ impl RuntimeConfig {
 
     pub fn websocket_config(&self) -> WebSocketConfig {
         WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(16 * 1024)
             .max_message_size(Some(self.max_ws_message_bytes))
             .max_frame_size(Some(self.max_ws_frame_bytes))
     }
@@ -508,6 +524,12 @@ impl RuntimeConfig {
         if cfg.max_ws_frame_bytes > cfg.max_ws_message_bytes {
             return Err("--max-ws-frame-bytes cannot exceed --max-ws-message-bytes".into());
         }
+        if cfg.max_inflight_requests == 0 {
+            return Err("--max-inflight-requests must be greater than 0".into());
+        }
+        if cfg.max_inflight_request_bytes == 0 {
+            return Err("--max-inflight-request-bytes must be greater than 0".into());
+        }
         for &code in &cfg.handover_close_codes {
             if code < 1000 {
                 return Err(format!(
@@ -527,6 +549,8 @@ impl RuntimeConfig {
             max_buffer_bytes: cfg.max_buffer_bytes,
             max_ws_message_bytes: cfg.max_ws_message_bytes,
             max_ws_frame_bytes: cfg.max_ws_frame_bytes,
+            max_inflight_requests: cfg.max_inflight_requests,
+            max_inflight_request_bytes: cfg.max_inflight_request_bytes,
             max_http_retry_body_bytes: cfg.max_http_retry_body_bytes,
             reconnect_initial: Duration::from_millis(cfg.reconnect_initial_ms.max(1)),
             reconnect_max: Duration::from_millis(
@@ -724,19 +748,27 @@ mod tests {
 
         let defaults = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
         assert_eq!(defaults.max_ws_message_bytes, 4_194_304);
-        assert_eq!(defaults.max_ws_frame_bytes, 1_048_576);
+        assert_eq!(defaults.max_ws_frame_bytes, 4_194_304);
+        assert_eq!(defaults.max_inflight_requests, 1024);
+        assert_eq!(defaults.max_inflight_request_bytes, 262_144);
         assert_eq!(defaults.ws_connect_timeout, Duration::from_secs(5));
         assert_eq!(defaults.reconnect_stable, Duration::from_secs(5));
         assert_eq!(defaults.handover_close_codes, vec![1001, 1006, 1012, 1013]);
         let ws_cfg = defaults.websocket_config();
+        assert_eq!(ws_cfg.read_buffer_size, 16 * 1024);
+        assert_eq!(ws_cfg.write_buffer_size, 16 * 1024);
         assert_eq!(ws_cfg.max_message_size, Some(4_194_304));
-        assert_eq!(ws_cfg.max_frame_size, Some(1_048_576));
+        assert_eq!(ws_cfg.max_frame_size, Some(4_194_304));
 
         let custom = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
             "--max-ws-message-bytes",
             "65536",
             "--max-ws-frame-bytes",
             "16384",
+            "--max-inflight-requests",
+            "128",
+            "--max-inflight-request-bytes",
+            "8192",
             "--ws-connect-timeout-ms",
             "1500",
             "--reconnect-stable-ms",
@@ -747,14 +779,18 @@ mod tests {
         .unwrap();
         assert_eq!(custom.max_ws_message_bytes, 65_536);
         assert_eq!(custom.max_ws_frame_bytes, 16_384);
+        assert_eq!(custom.max_inflight_requests, 128);
+        assert_eq!(custom.max_inflight_request_bytes, 8_192);
         assert_eq!(custom.ws_connect_timeout, Duration::from_millis(1_500));
         assert_eq!(custom.reconnect_stable, Duration::from_millis(2_000));
         assert_eq!(custom.handover_close_codes, vec![1001, 1012]);
 
-        // Zero message/frame limits or frame > message fail validation.
+        // Zero message/frame/in-flight limits or frame > message fail validation.
         for bad_args in [
             ["--max-ws-message-bytes", "0"].as_slice(),
             ["--max-ws-frame-bytes", "0"].as_slice(),
+            ["--max-inflight-requests", "0"].as_slice(),
+            ["--max-inflight-request-bytes", "0"].as_slice(),
             [
                 "--max-ws-message-bytes",
                 "1024",

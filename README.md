@@ -43,12 +43,14 @@ Every CLI flag also accepts an environment variable:
 | `--max-buffer-frames` | `WS_RELAY_MAX_BUFFER_FRAMES` | `256` | Maximum client frames buffered during handover |
 | `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover (1 MiB) |
 | `--max-ws-message-bytes` | `WS_RELAY_MAX_WS_MESSAGE_BYTES` | `4194304` | Maximum WebSocket message size in bytes on downstream and upstream sockets (4 MiB; closes with `1009` on overflow) |
-| `--max-ws-frame-bytes` | `WS_RELAY_MAX_WS_FRAME_BYTES` | `1048576` | Maximum single WebSocket frame payload size in bytes on downstream and upstream sockets (1 MiB; closes with `1009` on overflow) |
+| `--max-ws-frame-bytes` | `WS_RELAY_MAX_WS_FRAME_BYTES` | `4194304` | Maximum single WebSocket frame payload size in bytes on downstream and upstream sockets (4 MiB; closes with `1009` on overflow) |
+| `--max-inflight-requests` | `WS_RELAY_MAX_INFLIGHT_REQUESTS` | `1024` | Maximum in-flight non-subscription RPC requests tracked per WebSocket connection (closes with `1008` on overflow) |
+| `--max-inflight-request-bytes` | `WS_RELAY_MAX_INFLIGHT_REQUEST_BYTES` | `262144` | Maximum total bytes of in-flight non-subscription RPC request IDs tracked per WebSocket connection (256 KiB; closes with `1008` on overflow) |
 | `--reconnect-initial-ms` | `WS_RELAY_RECONNECT_INITIAL_MS` | `25` | Initial reconnect backoff in milliseconds |
 | `--reconnect-max-ms` | `WS_RELAY_RECONNECT_MAX_MS` | `500` | Maximum reconnect backoff in milliseconds |
 | `--reconnect-timeout-ms` | `WS_RELAY_RECONNECT_TIMEOUT_MS` | `30000` | Maximum time to reconnect before closing downstream |
 | `--ws-connect-timeout-ms` | `WS_RELAY_WS_CONNECT_TIMEOUT_MS` | `5000` | Per-attempt timeout in milliseconds for upstream WebSocket TCP connect, handshake, and replay |
-| `--reconnect-stable-ms` | `WS_RELAY_RECONNECT_STABLE_MS` | `5000` | Minimum time in milliseconds a reconnected upstream must stay healthy before reconnect backoff resets |
+| `--reconnect-stable-ms` | `WS_RELAY_RECONNECT_STABLE_MS` | `5000` | Minimum time in milliseconds a reconnected upstream must stay healthy before reconnect backoff resets and `ws_relay_seamless_handovers_total` increments |
 | `--handover-close-codes` | `WS_RELAY_HANDOVER_CLOSE_CODES` | `1001,1006,1012,1013` | Comma-separated upstream WebSocket close codes that trigger handover instead of forwarding to downstream |
 | `--http-retry-attempts` | `WS_RELAY_HTTP_RETRY_ATTEMPTS` | `3` | Connect retry attempts for idempotent HTTP methods |
 | `--http-retry-delay-ms` | `WS_RELAY_HTTP_RETRY_DELAY_MS` | `50` | Initial retry delay for idempotent HTTP connect retries |

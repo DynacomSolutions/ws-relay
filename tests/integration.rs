@@ -133,6 +133,20 @@ async fn http_get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&body).to_string())
 }
 
+async fn wait_for_metrics_contains(addr: SocketAddr, needle: &str, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (_, body) = http_get(addr, "/metrics").await;
+        if body.contains(needle) {
+            return body;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 #[tokio::test]
 async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
     // Reserve a port for upstream A and later reuse it for upstream B.
@@ -157,13 +171,15 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         max_buffer_frames: 256,
         max_buffer_bytes: 1_048_576,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 20,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -294,9 +310,13 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         ]
     );
 
-    // Check Prometheus metrics confirm 1 seamless handover and 0 failures.
-    let (status, metrics_body) = http_get(relay_addr, "/metrics").await;
-    assert_eq!(status, StatusCode::OK);
+    // Check Prometheus metrics confirm 1 seamless handover (after stability window) and 0 failures.
+    let metrics_body = wait_for_metrics_contains(
+        relay_addr,
+        "ws_relay_seamless_handovers_total 1",
+        Duration::from_secs(2),
+    )
+    .await;
     assert!(
         metrics_body.contains("ws_relay_seamless_handovers_total 1"),
         "metrics missing seamless handover count:\n{metrics_body}"
@@ -384,7 +404,9 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
@@ -551,7 +573,9 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
@@ -706,7 +730,9 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
@@ -798,13 +824,15 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -1005,13 +1033,15 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -1081,7 +1111,9 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
@@ -1186,7 +1218,9 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 16,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
@@ -1300,13 +1334,15 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -1410,7 +1446,12 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         .expect("upstream B second message");
     assert_eq!(second_b, post_msg);
 
-    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    let metrics_body = wait_for_metrics_contains(
+        relay_addr,
+        "ws_relay_seamless_handovers_total 1",
+        Duration::from_secs(2),
+    )
+    .await;
     assert!(
         metrics_body.contains("ws_relay_hold_app_pongs_total 2"),
         "expected 2 synthesized hold pongs in metrics:\n{metrics_body}"
@@ -1449,13 +1490,15 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -1731,13 +1774,15 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -1879,7 +1924,12 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         "B:ws_accepted:uri=/ws?orchestrationProtocol=2&wsTicket=ticket-v2:has_auth=false"
     );
 
-    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    let metrics_body = wait_for_metrics_contains(
+        relay_addr,
+        "ws_relay_seamless_handovers_total 1",
+        Duration::from_secs(2),
+    )
+    .await;
     assert!(
         metrics_body.contains("ws_relay_ws_ticket_remints_total 1"),
         "expected 1 ticket re-mint in metrics:\n{metrics_body}"
@@ -2028,7 +2078,9 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
@@ -2197,13 +2249,15 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
         max_ws_message_bytes: 4_194_304,
-        max_ws_frame_bytes: 1_048_576,
+        max_ws_frame_bytes: 4_194_304,
+        max_inflight_requests: 1024,
+        max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
         ws_connect_timeout_ms: 5_000,
-        reconnect_stable_ms: 5_000,
+        reconnect_stable_ms: 50,
         handover_close_codes: vec![1001, 1006, 1012, 1013],
         http_retry_attempts: 3,
         http_retry_delay_ms: 20,
@@ -2314,7 +2368,12 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
         "reconnect URI must carry freshly minted wsTicket and omit stale dpop"
     );
 
-    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    let metrics_body = wait_for_metrics_contains(
+        relay_addr,
+        "ws_relay_seamless_handovers_total 1",
+        Duration::from_secs(2),
+    )
+    .await;
     assert!(metrics_body.contains("ws_relay_ws_ticket_remints_total 1"));
     assert!(metrics_body.contains("ws_relay_seamless_handovers_total 1"));
     assert!(metrics_body.contains("ws_relay_failed_handovers_total 0"));
@@ -2643,6 +2702,13 @@ async fn f03_rapid_1012_reconnect_storm_throttled_by_persistent_backoff() {
         "expected persistent backoff to throttle 1012 storm to 3..=8 accepts in 500ms, got {total_accepts}"
     );
 
+    // Reconnect storm never stayed up for `reconnect_stable`, so seamless_handovers_total must remain 0.
+    let (_, metrics_body) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics_body.contains("ws_relay_seamless_handovers_total 0"),
+        "expected ws_relay_seamless_handovers_total 0 during reconnect storm:\n{metrics_body}"
+    );
+
     let _ = client.close(None).await;
     let _ = stop_tx.send(true);
     let _ = shutdown_tx.send(true);
@@ -2847,4 +2913,53 @@ async fn f04_sigterm_cancels_stalled_initial_upstream_connect_immediately() {
 
     let _ = stop_stall_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), stall_task).await;
+}
+
+#[tokio::test]
+async fn default_ws_frame_limit_allows_unfragmented_1500kib_upstream_snapshot() {
+    use clap::Parser;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let (client_res, backend_res) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws")),
+        async {
+            let (stream, _) = upstream_listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await
+        }
+    );
+    let (mut client, _) = client_res.unwrap();
+    let mut backend = backend_res.unwrap();
+
+    let payload = "s".repeat(1_572_864); // 1.5 MiB unfragmented frame
+    backend
+        .send(Message::Text(payload.clone().into()))
+        .await
+        .unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(3), client.next())
+        .await
+        .expect("timed out waiting for 1.5 MiB snapshot")
+        .expect("client stream open")
+        .expect("valid ws text frame");
+    assert_eq!(received, Message::Text(payload.into()));
+
+    let _ = client.close(None).await;
+    let _ = backend.close(None).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }
