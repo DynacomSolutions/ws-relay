@@ -1,3 +1,5 @@
+use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 use tokio_tungstenite::tungstenite::Message;
@@ -86,6 +88,22 @@ impl FrameMatcher {
                 };
                 json_scalar_matches(val, expected)
             }
+        }
+    }
+
+    fn matches_envelope(&self, msg: &Message, envelope: Option<&RpcEnvelope>) -> bool {
+        match self {
+            Self::EffectStream(tag) => envelope.is_some_and(|env| {
+                env.kind.as_deref() == Some("Request")
+                    && env.tag.as_deref() == Some(tag.as_str())
+                    && env.id.as_deref().is_some_and(|id| !id.is_empty())
+            }),
+            Self::Prefix(prefix) => match msg {
+                Message::Text(text) => text.starts_with(prefix.as_str()),
+                Message::Binary(bytes) => bytes.starts_with(prefix.as_bytes()),
+                _ => false,
+            },
+            Self::JsonField { .. } => false,
         }
     }
 }
@@ -255,6 +273,20 @@ impl std::fmt::Display for InFlightLimitExceeded {
 
 impl std::error::Error for InFlightLimitExceeded {}
 
+/// Pre-validated in-flight RPC tracking updates extracted from a single client frame.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PendingRpcEvents {
+    had_request: bool,
+    added: BTreeSet<String>,
+    removed: BTreeSet<String>,
+}
+
+impl PendingRpcEvents {
+    pub fn has_request(&self) -> bool {
+        self.had_request
+    }
+}
+
 const DEFAULT_MAX_IN_FLIGHT_REQUESTS: usize = 1024;
 const DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES: usize = 262_144;
 
@@ -368,76 +400,49 @@ impl FrameRecorder {
     /// Checks whether tracking `msg` would exceed the configured in-flight request count or byte
     /// limits, without mutating recorder state.
     pub fn check_in_flight_limit(&self, msg: &Message) -> Result<(), InFlightLimitExceeded> {
-        let events = extract_effect_rpc_events(msg, self.effect_streams);
-        if events.is_empty() {
-            return Ok(());
-        }
-        let mut count = self.in_flight_requests.len();
-        let mut bytes = self.total_in_flight_request_bytes;
-        let mut added = BTreeSet::<&str>::new();
-        let mut removed = BTreeSet::<&str>::new();
+        self.prepare_sent_request(msg).map(|_| ())
+    }
 
-        for event in &events {
-            match event {
-                RpcClientEvent::Request(id) => {
-                    let id_str = id.as_str();
-                    if self.is_recorded_effect_stream_id(id_str) {
-                        continue;
-                    }
-                    let already_present = added.contains(id_str)
-                        || (self.in_flight_requests.contains(id_str) && !removed.contains(id_str));
-                    if already_present {
-                        continue;
-                    }
-                    if count >= self.max_in_flight_requests {
-                        return Err(InFlightLimitExceeded::Count {
-                            limit: self.max_in_flight_requests,
-                        });
-                    }
-                    if bytes.saturating_add(id_str.len()) > self.max_in_flight_request_bytes {
-                        return Err(InFlightLimitExceeded::Bytes {
-                            limit: self.max_in_flight_request_bytes,
-                        });
-                    }
-                    count += 1;
-                    bytes += id_str.len();
-                    removed.remove(id_str);
-                    added.insert(id_str);
-                }
-                RpcClientEvent::Interrupt(id) => {
-                    let id_str = id.as_str();
-                    let was_present = added.remove(id_str)
-                        || (self.in_flight_requests.contains(id_str) && removed.insert(id_str));
-                    if was_present {
-                        count = count.saturating_sub(1);
-                        bytes = bytes.saturating_sub(id_str.len());
-                    }
-                }
-            }
+    /// Parses and validates in-flight RPC tracking updates for `msg` in a single pass, stopping
+    /// immediately if the configured count or byte limit is exceeded.
+    pub fn prepare_sent_request(
+        &self,
+        msg: &Message,
+    ) -> Result<PendingRpcEvents, InFlightLimitExceeded> {
+        let Message::Text(text) = msg else {
+            return Ok(PendingRpcEvents::default());
+        };
+        if !text.contains("\"_tag\"")
+            || (!text.contains("\"Request\"") && !text.contains("\"Interrupt\""))
+        {
+            return Ok(PendingRpcEvents::default());
         }
-        Ok(())
+        let mut collector = InFlightEventCollector::new(self);
+        collector.parse_str(text)?;
+        Ok(collector.pending)
+    }
+
+    /// Applies pre-validated in-flight RPC updates from [`Self::prepare_sent_request`] or
+    /// [`Self::observe_and_prepare`] without re-parsing the frame.
+    /// Returns `Ok(true)` if the frame carried at least one non-subscription `Request`.
+    pub fn commit_sent_request(
+        &mut self,
+        pending: PendingRpcEvents,
+    ) -> Result<bool, InFlightLimitExceeded> {
+        for id in &pending.removed {
+            self.remove_in_flight(id);
+        }
+        for id in pending.added {
+            self.insert_in_flight(id)?;
+        }
+        Ok(pending.had_request)
     }
 
     /// Updates in-flight tracking for a client RPC frame (`Request` adds, `Interrupt` clears).
     /// Returns `Ok(true)` if the frame carried at least one non-subscription `Request`.
     pub fn track_sent_request(&mut self, msg: &Message) -> Result<bool, InFlightLimitExceeded> {
-        let events = extract_effect_rpc_events(msg, self.effect_streams);
-        let mut had_request = false;
-        for event in events {
-            match event {
-                RpcClientEvent::Request(id) => {
-                    if self.is_recorded_effect_stream_id(&id) {
-                        continue;
-                    }
-                    self.insert_in_flight(id)?;
-                    had_request = true;
-                }
-                RpcClientEvent::Interrupt(id) => {
-                    self.remove_in_flight(&id);
-                }
-            }
-        }
-        Ok(had_request)
+        let pending = self.prepare_sent_request(msg)?;
+        self.commit_sent_request(pending)
     }
 
     pub fn in_flight_request_count(&self) -> usize {
@@ -467,8 +472,20 @@ impl FrameRecorder {
         if !text.contains("\"_tag\"") || !text.contains("\"Interrupt\"") {
             return;
         }
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
-            self.clear_in_flight_interrupts(&value);
+        let mut to_remove = Vec::new();
+        let mut on_envelope = |env: RpcEnvelope| -> Result<(), ()> {
+            if env.kind.as_deref() == Some("Interrupt")
+                && let Some(id) = env.request_id.as_deref()
+                && self.in_flight_requests.contains(id)
+            {
+                to_remove.push(id.to_owned());
+            }
+            Ok(())
+        };
+        if parse_rpc_envelopes(text, &mut on_envelope).is_ok() {
+            for id in &to_remove {
+                self.remove_in_flight(id);
+            }
         }
     }
 
@@ -493,6 +510,12 @@ impl FrameRecorder {
     // Effect RPC uses Request.id but Interrupt.requestId and Exit.requestId.
     // Ignore unknown IDs so cancellation of a pending non-stream RPC can still
     // reach its upstream through the normal buffering path.
+    fn forget_rpc_id(&mut self, id: &str) -> bool {
+        let before = self.entries.len();
+        self.retain_entries(|entry| entry.key.as_deref() != Some(id));
+        before != self.entries.len()
+    }
+
     fn forget_rpc(&mut self, frame: &Value, kind: &str) -> bool {
         if frame.get("_tag").and_then(Value::as_str) != Some(kind) {
             return false;
@@ -500,9 +523,7 @@ impl FrameRecorder {
         let Some(id) = frame.get("requestId").and_then(Value::as_str) else {
             return false;
         };
-        let before = self.entries.len();
-        self.retain_entries(|entry| entry.key.as_deref() != Some(id));
-        before != self.entries.len()
+        self.forget_rpc_id(id)
     }
 
     /// Called for server frames on the same connection as the recorded requests.
@@ -516,54 +537,45 @@ impl FrameRecorder {
         if !text.contains("\"_tag\"") {
             return;
         }
-        if let Ok(frame) = serde_json::from_str::<Value>(text) {
-            match frame {
-                Value::Array(batch) => {
-                    for part in &batch {
-                        self.observe_rpc(part);
+        let mut updates = Vec::new();
+        let mut on_envelope = |env: UpstreamRpcEnvelope| -> Result<(), ()> {
+            match env.kind.as_deref() {
+                Some("Exit") => {
+                    if let Some(id) = env.request_id {
+                        updates.push(UpstreamRpcAction::Exit(id));
                     }
                 }
-                _ => self.observe_rpc(&frame),
+                Some("Chunk") if self.effect_streams && !self.entries.is_empty() => {
+                    if let (Some(id), Some(sequence)) = (env.request_id, env.max_sequence) {
+                        updates.push(UpstreamRpcAction::Chunk { id, sequence });
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        if parse_upstream_rpc_envelopes(text, &mut on_envelope).is_ok() {
+            for action in updates {
+                match action {
+                    UpstreamRpcAction::Exit(id) => {
+                        self.remove_in_flight(&id);
+                        if self.effect_streams {
+                            self.retain_entries(|entry| entry.key.as_deref() != Some(id.as_str()));
+                        }
+                    }
+                    UpstreamRpcAction::Chunk { id, sequence } => {
+                        self.update_thread_cursor(&id, sequence);
+                    }
+                }
             }
         }
     }
 
-    fn observe_rpc(&mut self, frame: &Value) {
-        if frame.get("_tag").and_then(Value::as_str) == Some("Exit") {
-            if let Some(id) = frame.get("requestId").and_then(Value::as_str) {
-                self.remove_in_flight(id);
-                if self.effect_streams {
-                    self.retain_entries(|entry| entry.key.as_deref() != Some(id));
-                }
-            }
-            return;
-        }
-        if !self.effect_streams || self.entries.is_empty() || frame["_tag"] != "Chunk" {
-            return;
-        }
-        let Some(id) = frame["requestId"].as_str() else {
-            return;
-        };
+    fn update_thread_cursor(&mut self, id: &str, sequence: u64) {
         let Some(entry) = self
             .entries
             .iter_mut()
             .find(|entry| entry.key.as_deref() == Some(id))
-        else {
-            return;
-        };
-        // Only the thread subscription uses this cursor. Nested sequences
-        // in the projection or event payload belong to other timelines.
-        let Some(values) = frame["values"].as_array() else {
-            return;
-        };
-        let Some(sequence) = values
-            .iter()
-            .filter_map(|update| match update["kind"].as_str()? {
-                "snapshot" => update["snapshotSequence"].as_u64(),
-                "event" => update["sequence"].as_u64(),
-                _ => None,
-            })
-            .max()
         else {
             return;
         };
@@ -586,6 +598,242 @@ impl FrameRecorder {
         }
     }
 
+    fn uses_only_rpc_envelope(&self) -> bool {
+        let has_json_field_matcher = self
+            .record_matchers
+            .iter()
+            .chain(self.unrecord_matchers.iter())
+            .any(|m| matches!(m, FrameMatcher::JsonField { .. }));
+        !has_json_field_matcher
+            && (self.key_path.is_none()
+                || self
+                    .key_path
+                    .as_deref()
+                    .is_some_and(|p| p.len() == 1 && p[0] == "id"))
+    }
+
+    fn record_entry(&mut self, msg: &Message, key: Option<String>, size: usize) {
+        if let Some(ref k) = key {
+            self.remove_in_flight(k);
+            self.retain_entries(|entry| entry.key.as_deref() != Some(k.as_str()));
+        } else {
+            self.retain_entries(|entry| entry.message != *msg);
+        }
+        while self.entries.len() >= self.max_recorded
+            || self.total_recorded_bytes.saturating_add(size) > self.max_recorded_bytes
+        {
+            if self.entries.is_empty() {
+                break;
+            }
+            let removed = self.entries.remove(0);
+            self.total_recorded_bytes = self.total_recorded_bytes.saturating_sub(removed.size);
+        }
+        self.total_recorded_bytes += size;
+        self.entries.push(RecordedEntry {
+            key,
+            message: msg.clone(),
+            size,
+        });
+    }
+
+    fn observe_with_envelope(
+        &mut self,
+        msg: &Message,
+        size: usize,
+        envelope: Option<&RpcEnvelope>,
+    ) -> ObserveOutcome {
+        if let Some(env) = envelope
+            && env.kind.as_deref() == Some("Interrupt")
+            && let Some(id) = env.request_id.as_deref()
+        {
+            self.remove_in_flight(id);
+            if self.effect_streams && self.forget_rpc_id(id) {
+                return ObserveOutcome::Unrecorded;
+            }
+        }
+
+        if self
+            .unrecord_matchers
+            .iter()
+            .any(|m| m.matches_envelope(msg, envelope))
+        {
+            let key = if self.key_path.is_some() {
+                envelope
+                    .and_then(|env| env.id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
+            } else if self.key_path.is_some() {
+                return ObserveOutcome::Ignored;
+            } else {
+                self.entries.clear();
+                self.total_recorded_bytes = 0;
+            }
+            return ObserveOutcome::Unrecorded;
+        }
+
+        if self
+            .record_matchers
+            .iter()
+            .any(|m| m.matches_envelope(msg, envelope))
+        {
+            let key = if self.key_path.is_some() {
+                envelope
+                    .and_then(|env| env.id.as_deref())
+                    .filter(|id| !id.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            };
+            if self.key_path.is_some() && key.is_none() {
+                return ObserveOutcome::Ignored;
+            }
+            self.record_entry(msg, key, size);
+            return ObserveOutcome::Recorded;
+        }
+
+        ObserveOutcome::Ignored
+    }
+
+    /// Observes a client frame for subscription recording/unrecording AND pre-validates any
+    /// in-flight RPC tracking updates, parsing the frame at most once.
+    pub fn observe_and_prepare(
+        &mut self,
+        msg: &Message,
+    ) -> Result<(ObserveOutcome, PendingRpcEvents), InFlightLimitExceeded> {
+        if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
+            return Ok((ObserveOutcome::Ignored, PendingRpcEvents::default()));
+        }
+
+        let size = message_byte_len(msg);
+        let can_record = !(self.record_matchers.is_empty() && self.unrecord_matchers.is_empty())
+            && self.max_recorded_bytes > 0
+            && size <= self.max_recorded_bytes;
+
+        if !can_record {
+            let mut pending = self.prepare_sent_request(msg)?;
+            if !pending.removed.is_empty() {
+                for id in std::mem::take(&mut pending.removed) {
+                    self.remove_in_flight(&id);
+                }
+            }
+            return Ok((ObserveOutcome::Ignored, pending));
+        }
+
+        if self.uses_only_rpc_envelope() {
+            let trimmed_first = match msg {
+                Message::Text(text) => text.trim_start().as_bytes().first().copied(),
+                _ => None,
+            };
+            if let (Message::Text(text), Some(b'{')) = (msg, trimmed_first) {
+                let needs_parse = self.effect_streams
+                    || self.key_path.is_some()
+                    || (text.contains("\"_tag\"")
+                        && (text.contains("\"Request\"") || text.contains("\"Interrupt\"")));
+                let envelope = if needs_parse {
+                    serde_json::from_str::<RpcEnvelope>(text).ok()
+                } else {
+                    None
+                };
+                let outcome = self.observe_with_envelope(msg, size, envelope.as_ref());
+                if outcome != ObserveOutcome::Ignored {
+                    return Ok((outcome, PendingRpcEvents::default()));
+                }
+                if let Some(env) = envelope {
+                    let mut collector = InFlightEventCollector::new(self);
+                    collector.visit_envelope(env)?;
+                    return Ok((ObserveOutcome::Ignored, collector.pending));
+                }
+                return Ok((ObserveOutcome::Ignored, PendingRpcEvents::default()));
+            }
+            let outcome = self.observe_with_envelope(msg, size, None);
+            if outcome != ObserveOutcome::Ignored {
+                return Ok((outcome, PendingRpcEvents::default()));
+            }
+            if trimmed_first == Some(b'[') {
+                let mut pending = self.prepare_sent_request(msg)?;
+                if !pending.removed.is_empty() {
+                    for id in std::mem::take(&mut pending.removed) {
+                        self.remove_in_flight(&id);
+                    }
+                }
+                return Ok((ObserveOutcome::Ignored, pending));
+            }
+            return Ok((ObserveOutcome::Ignored, PendingRpcEvents::default()));
+        }
+
+        // General path: custom JsonField matcher or custom key_path, bounded by max_recorded_bytes.
+        let parsed_value = match msg {
+            Message::Text(text) => serde_json::from_str::<Value>(text).ok(),
+            _ => None,
+        };
+        let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
+        if let Some(val) = parsed_value.as_ref() {
+            self.clear_in_flight_interrupts(val);
+        }
+        let outcome = self.observe_with_value(msg, size, parsed_obj);
+        if outcome != ObserveOutcome::Ignored {
+            return Ok((outcome, PendingRpcEvents::default()));
+        }
+        if let Some(val) = parsed_value.as_ref() {
+            let mut collector = InFlightEventCollector::new(self);
+            collector.collect_value(val)?;
+            return Ok((ObserveOutcome::Ignored, collector.pending));
+        }
+        Ok((ObserveOutcome::Ignored, PendingRpcEvents::default()))
+    }
+
+    fn observe_with_value(
+        &mut self,
+        msg: &Message,
+        size: usize,
+        parsed_json: Option<&Value>,
+    ) -> ObserveOutcome {
+        if self.effect_streams
+            && parsed_json.is_some_and(|frame| self.forget_rpc(frame, "Interrupt"))
+        {
+            return ObserveOutcome::Unrecorded;
+        }
+        if self
+            .unrecord_matchers
+            .iter()
+            .any(|m| m.matches(msg, parsed_json))
+        {
+            if let Some(key) = self.extract_key(parsed_json) {
+                self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
+            } else if self.key_path.is_some() {
+                // When a key field is configured, ignore unrecord frames missing a valid scalar key
+                // instead of wiping all subscriptions on a malformed frame.
+                return ObserveOutcome::Ignored;
+            } else {
+                self.entries.clear();
+                self.total_recorded_bytes = 0;
+            }
+            return ObserveOutcome::Unrecorded;
+        }
+
+        if self
+            .record_matchers
+            .iter()
+            .any(|m| m.matches(msg, parsed_json))
+        {
+            let key = self.extract_key(parsed_json);
+            if self.key_path.is_some() && key.is_none() {
+                // Reject subscription frames that do not carry a valid key when key-based
+                // deduplication is configured.
+                return ObserveOutcome::Ignored;
+            }
+            self.record_entry(msg, key, size);
+            return ObserveOutcome::Recorded;
+        }
+
+        ObserveOutcome::Ignored
+    }
+
     pub fn observe(&mut self, msg: &Message) -> ObserveOutcome {
         if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
             return ObserveOutcome::Ignored;
@@ -603,91 +851,39 @@ impl FrameRecorder {
             return ObserveOutcome::Ignored;
         }
 
-        let has_json_matcher = self
-            .record_matchers
-            .iter()
-            .chain(self.unrecord_matchers.iter())
-            .any(|m| matches!(m, FrameMatcher::JsonField { .. }));
-        let needs_json = self.key_path.is_some() || has_json_matcher;
-
-        let parsed_json = if needs_json {
-            match msg {
-                Message::Text(text) => serde_json::from_str::<Value>(text)
-                    .ok()
-                    .filter(|v| v.is_object()),
+        if self.uses_only_rpc_envelope() {
+            let trimmed_first = match msg {
+                Message::Text(text) => text.trim_start().as_bytes().first().copied(),
                 _ => None,
+            };
+            if let (Message::Text(text), Some(b'{')) = (msg, trimmed_first) {
+                let needs_parse = self.effect_streams
+                    || self.key_path.is_some()
+                    || (!self.in_flight_requests.is_empty()
+                        && text.contains("\"_tag\"")
+                        && text.contains("\"Interrupt\""));
+                let envelope = if needs_parse {
+                    serde_json::from_str::<RpcEnvelope>(text).ok()
+                } else {
+                    None
+                };
+                return self.observe_with_envelope(msg, size, envelope.as_ref());
             }
-        } else {
-            None
+            if trimmed_first == Some(b'[') {
+                self.clear_in_flight_interrupts_in_msg(msg);
+            }
+            return self.observe_with_envelope(msg, size, None);
+        }
+
+        let parsed_value = match msg {
+            Message::Text(text) => serde_json::from_str::<Value>(text).ok(),
+            _ => None,
         };
-
-        if let Some(frame) = parsed_json.as_ref() {
-            self.clear_in_flight_interrupts(frame);
-        } else {
-            self.clear_in_flight_interrupts_in_msg(msg);
+        if let Some(val) = parsed_value.as_ref() {
+            self.clear_in_flight_interrupts(val);
         }
-
-        if self.effect_streams
-            && parsed_json
-                .as_ref()
-                .is_some_and(|frame| self.forget_rpc(frame, "Interrupt"))
-        {
-            return ObserveOutcome::Unrecorded;
-        }
-        if self
-            .unrecord_matchers
-            .iter()
-            .any(|m| m.matches(msg, parsed_json.as_ref()))
-        {
-            if let Some(key) = self.extract_key(parsed_json.as_ref()) {
-                self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
-            } else if self.key_path.is_some() {
-                // When a key field is configured, ignore unrecord frames missing a valid scalar key
-                // instead of wiping all subscriptions on a malformed frame.
-                return ObserveOutcome::Ignored;
-            } else {
-                self.entries.clear();
-                self.total_recorded_bytes = 0;
-            }
-            return ObserveOutcome::Unrecorded;
-        }
-
-        if self
-            .record_matchers
-            .iter()
-            .any(|m| m.matches(msg, parsed_json.as_ref()))
-        {
-            let key = self.extract_key(parsed_json.as_ref());
-            if self.key_path.is_some() && key.is_none() {
-                // Reject subscription frames that do not carry a valid key when key-based
-                // deduplication is configured.
-                return ObserveOutcome::Ignored;
-            }
-            if let Some(ref k) = key {
-                self.remove_in_flight(k);
-                self.retain_entries(|entry| entry.key.as_deref() != Some(k.as_str()));
-            } else {
-                self.retain_entries(|entry| entry.message != *msg);
-            }
-            while self.entries.len() >= self.max_recorded
-                || self.total_recorded_bytes.saturating_add(size) > self.max_recorded_bytes
-            {
-                if self.entries.is_empty() {
-                    break;
-                }
-                let removed = self.entries.remove(0);
-                self.total_recorded_bytes = self.total_recorded_bytes.saturating_sub(removed.size);
-            }
-            self.total_recorded_bytes += size;
-            self.entries.push(RecordedEntry {
-                key,
-                message: msg.clone(),
-                size,
-            });
-            return ObserveOutcome::Recorded;
-        }
-
-        ObserveOutcome::Ignored
+        let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
+        self.observe_with_value(msg, size, parsed_obj)
     }
 
     pub fn replay_frames(&self) -> Vec<Message> {
@@ -771,16 +967,14 @@ impl FrameBuffer {
         dropped
     }
 
+    pub fn front(&self) -> Option<&Message> {
+        self.frames.front().map(|(msg, _)| msg)
+    }
+
     pub fn pop_front(&mut self) -> Option<Message> {
         let (msg, size) = self.frames.pop_front()?;
         self.total_bytes = self.total_bytes.saturating_sub(size);
         Some(msg)
-    }
-
-    pub fn push_front(&mut self, msg: Message) {
-        let size = message_byte_len(&msg);
-        self.total_bytes += size;
-        self.frames.push_front((msg, size));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -788,66 +982,590 @@ impl FrameBuffer {
     }
 }
 
-enum RpcClientEvent {
-    Request(String),
-    Interrupt(String),
+/// Minimal typed Effect RPC client envelope: Serde skips `payload`, `headers`, and all other
+/// unknown fields in O(1) memory without building a `serde_json::Value` DOM tree.
+#[derive(Deserialize)]
+struct RpcEnvelope {
+    #[serde(
+        rename = "_tag",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    tag: Option<String>,
+    #[serde(
+        rename = "requestId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    request_id: Option<String>,
 }
 
-fn extract_effect_rpc_events(msg: &Message, effect_streams: bool) -> Vec<RpcClientEvent> {
-    let Message::Text(text) = msg else {
-        return Vec::new();
-    };
-    if !text.contains("\"_tag\"")
-        || (!text.contains("\"Request\"") && !text.contains("\"Interrupt\""))
-    {
-        return Vec::new();
+/// Minimal typed Effect RPC upstream envelope for `Exit` and `Chunk` cursor tracking.
+#[derive(Deserialize)]
+struct UpstreamRpcEnvelope {
+    #[serde(
+        rename = "_tag",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    kind: Option<String>,
+    #[serde(
+        rename = "requestId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    request_id: Option<String>,
+    #[serde(
+        rename = "values",
+        default,
+        deserialize_with = "deserialize_chunk_max_sequence"
+    )]
+    max_sequence: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ChunkUpdate {
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    kind: Option<String>,
+    #[serde(
+        rename = "snapshotSequence",
+        default,
+        deserialize_with = "deserialize_optional_u64"
+    )]
+    snapshot_sequence: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    sequence: Option<u64>,
+}
+
+enum UpstreamRpcAction {
+    Exit(String),
+    Chunk { id: String, sequence: u64 },
+}
+
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalStringVisitor;
+
+    impl<'de> Visitor<'de> for OptionalStringVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
     }
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    collect_effect_rpc_events(&value, effect_streams, &mut out);
-    out
+
+    deserializer.deserialize_any(OptionalStringVisitor)
 }
 
-fn collect_effect_rpc_events(value: &Value, effect_streams: bool, out: &mut Vec<RpcClientEvent>) {
-    match value {
-        Value::Array(batch) => {
-            for item in batch {
-                collect_effect_rpc_events(item, effect_streams, out);
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalU64Visitor;
+
+    impl<'de> Visitor<'de> for OptionalU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptionalU64Visitor)
+}
+
+struct MaybeChunkUpdate(Option<ChunkUpdate>);
+
+impl<'de> Deserialize<'de> for MaybeChunkUpdate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct MaybeChunkUpdateVisitor;
+
+        impl<'de> Visitor<'de> for MaybeChunkUpdateVisitor {
+            type Value = MaybeChunkUpdate;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a chunk update object or other JSON value")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let update = ChunkUpdate::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(MaybeChunkUpdate(Some(update)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeChunkUpdate(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeChunkUpdate(None))
             }
         }
-        Value::Object(_) => match value.get("_tag").and_then(Value::as_str) {
-            Some("Request") => {
-                let Some(id) = value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                else {
-                    return;
-                };
-                if !effect_streams
-                    && value
-                        .get("tag")
-                        .and_then(Value::as_str)
-                        .is_none_or(str::is_empty)
-                {
-                    return;
+
+        deserializer.deserialize_any(MaybeChunkUpdateVisitor)
+    }
+}
+
+fn deserialize_chunk_max_sequence<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ChunkValuesVisitor;
+
+    impl<'de> Visitor<'de> for ChunkValuesVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array of chunk updates")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut max_seq: Option<u64> = None;
+            while let Some(MaybeChunkUpdate(maybe_update)) = seq.next_element()? {
+                if let Some(update) = maybe_update {
+                    let seq_num = match update.kind.as_deref() {
+                        Some("snapshot") => update.snapshot_sequence,
+                        Some("event") => update.sequence,
+                        _ => None,
+                    };
+                    if let Some(n) = seq_num {
+                        max_seq = Some(max_seq.map_or(n, |cur| cur.max(n)));
+                    }
                 }
-                out.push(RpcClientEvent::Request(id.to_string()));
+            }
+            Ok(max_seq)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(ChunkValuesVisitor)
+}
+
+const MAX_RPC_BATCH_DEPTH: usize = 16;
+
+struct EnvelopeStreamSeed<'a, T, F> {
+    on_envelope: &'a mut F,
+    depth: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<'de, T, F> DeserializeSeed<'de> for EnvelopeStreamSeed<'_, T, F>
+where
+    T: Deserialize<'de>,
+    F: FnMut(T) -> Result<(), ()>,
+{
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, T, F> Visitor<'de> for EnvelopeStreamSeed<'_, T, F>
+where
+    T: Deserialize<'de>,
+    F: FnMut(T) -> Result<(), ()>,
+{
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object or array of RPC envelopes")
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let env = T::deserialize(de::value::MapAccessDeserializer::new(map))?;
+        (self.on_envelope)(env).map_err(|()| de::Error::custom("stopped"))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        if self.depth >= MAX_RPC_BATCH_DEPTH {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(());
+        }
+        while seq
+            .next_element_seed(EnvelopeStreamSeed::<T, F> {
+                on_envelope: &mut *self.on_envelope,
+                depth: self.depth + 1,
+                _marker: std::marker::PhantomData,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+}
+
+fn parse_rpc_envelopes<F>(text: &str, on_envelope: &mut F) -> Result<(), serde_json::Error>
+where
+    F: FnMut(RpcEnvelope) -> Result<(), ()>,
+{
+    let mut de = serde_json::Deserializer::from_str(text);
+    let seed = EnvelopeStreamSeed::<RpcEnvelope, F> {
+        on_envelope,
+        depth: 0,
+        _marker: std::marker::PhantomData,
+    };
+    seed.deserialize(&mut de)?;
+    de.end()
+}
+
+fn parse_upstream_rpc_envelopes<F>(text: &str, on_envelope: &mut F) -> Result<(), serde_json::Error>
+where
+    F: FnMut(UpstreamRpcEnvelope) -> Result<(), ()>,
+{
+    let mut de = serde_json::Deserializer::from_str(text);
+    let seed = EnvelopeStreamSeed::<UpstreamRpcEnvelope, F> {
+        on_envelope,
+        depth: 0,
+        _marker: std::marker::PhantomData,
+    };
+    seed.deserialize(&mut de)?;
+    de.end()
+}
+
+struct InFlightEventCollector<'a> {
+    recorder: &'a FrameRecorder,
+    count: usize,
+    bytes: usize,
+    pending: PendingRpcEvents,
+}
+
+impl<'a> InFlightEventCollector<'a> {
+    fn new(recorder: &'a FrameRecorder) -> Self {
+        Self {
+            recorder,
+            count: recorder.in_flight_requests.len(),
+            bytes: recorder.total_in_flight_request_bytes,
+            pending: PendingRpcEvents::default(),
+        }
+    }
+
+    fn parse_str(&mut self, text: &str) -> Result<(), InFlightLimitExceeded> {
+        let mut limit_err: Option<InFlightLimitExceeded> = None;
+        let mut on_envelope = |env: RpcEnvelope| -> Result<(), ()> {
+            if let Err(err) = self.visit_envelope(env) {
+                limit_err = Some(err);
+                return Err(());
+            }
+            Ok(())
+        };
+        let res = parse_rpc_envelopes(text, &mut on_envelope);
+        if let Some(err) = limit_err {
+            return Err(err);
+        }
+        if res.is_err() {
+            self.pending = PendingRpcEvents::default();
+        }
+        Ok(())
+    }
+
+    fn visit_envelope(&mut self, env: RpcEnvelope) -> Result<(), InFlightLimitExceeded> {
+        match env.kind.as_deref() {
+            Some("Request") => {
+                let Some(id) = env.id.filter(|id| !id.is_empty()) else {
+                    return Ok(());
+                };
+                if !self.recorder.effect_streams && env.tag.as_deref().is_none_or(str::is_empty) {
+                    return Ok(());
+                }
+                self.record_request(id)
             }
             Some("Interrupt") => {
-                if let Some(id) = value
-                    .get("requestId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                {
-                    out.push(RpcClientEvent::Interrupt(id.to_string()));
+                if let Some(id) = env.request_id.filter(|id| !id.is_empty()) {
+                    self.record_interrupt(&id);
                 }
+                Ok(())
             }
-            _ => {}
-        },
-        _ => {}
+            _ => Ok(()),
+        }
+    }
+
+    fn collect_value(&mut self, value: &Value) -> Result<(), InFlightLimitExceeded> {
+        match value {
+            Value::Array(batch) => {
+                for item in batch {
+                    self.collect_value(item)?;
+                }
+                Ok(())
+            }
+            Value::Object(_) => match value.get("_tag").and_then(Value::as_str) {
+                Some("Request") => {
+                    let Some(id) = value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        return Ok(());
+                    };
+                    if !self.recorder.effect_streams
+                        && value
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                    {
+                        return Ok(());
+                    }
+                    self.record_request(id.to_owned())
+                }
+                Some("Interrupt") => {
+                    if let Some(id) = value
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.record_interrupt(id);
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn record_request(&mut self, id: String) -> Result<(), InFlightLimitExceeded> {
+        if self.recorder.is_recorded_effect_stream_id(&id) {
+            return Ok(());
+        }
+        self.pending.had_request = true;
+        let already_present = self.pending.added.contains(&id)
+            || (self.recorder.in_flight_requests.contains(&id)
+                && !self.pending.removed.contains(&id));
+        if already_present {
+            return Ok(());
+        }
+        if self.count >= self.recorder.max_in_flight_requests {
+            return Err(InFlightLimitExceeded::Count {
+                limit: self.recorder.max_in_flight_requests,
+            });
+        }
+        let id_bytes = id.len();
+        if self.bytes.saturating_add(id_bytes) > self.recorder.max_in_flight_request_bytes {
+            return Err(InFlightLimitExceeded::Bytes {
+                limit: self.recorder.max_in_flight_request_bytes,
+            });
+        }
+        self.count += 1;
+        self.bytes += id_bytes;
+        if !self.pending.removed.remove(&id) {
+            self.pending.added.insert(id);
+        }
+        Ok(())
+    }
+
+    fn record_interrupt(&mut self, id: &str) {
+        let was_present = self.pending.added.remove(id)
+            || (self.recorder.in_flight_requests.contains(id)
+                && self.pending.removed.insert(id.to_owned()));
+        if was_present {
+            self.count = self.count.saturating_sub(1);
+            self.bytes = self.bytes.saturating_sub(id.len());
+        }
     }
 }
 
@@ -1193,5 +1911,98 @@ mod tests {
         assert_eq!(recorder.track_sent_request(&batch), Ok(true));
         assert_eq!(recorder.in_flight_request_count(), 0);
         assert_eq!(recorder.in_flight_request_bytes(), 0);
+    }
+
+    #[test]
+    fn four_mib_request_with_many_small_objects_tracks_id_without_memory_spike() {
+        #[cfg(target_os = "linux")]
+        fn read_vm_rss_bytes() -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    return Some(kb * 1024);
+                }
+            }
+            None
+        }
+
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:orchestration.subscribeThread").unwrap()],
+            vec![],
+            None,
+            16,
+            262_144,
+        );
+
+        // Build a ~4 MiB Request frame whose payload is an array of ~500,000 tiny objects `{"a":0}`.
+        // Parsing this into `serde_json::Value` allocates ~384 MiB of DOM nodes; typed streaming
+        // deserialization skips `payload` in O(1) memory.
+        let count = 500_000usize;
+        let mut req_json = String::with_capacity(count * 8 + 128);
+        req_json.push_str(
+            r#"{"_tag":"Request","id":"big-req-1","tag":"orchestration.dispatchCommand","payload":["#,
+        );
+        for i in 0..count {
+            if i > 0 {
+                req_json.push(',');
+            }
+            req_json.push_str(r#"{"a":0}"#);
+        }
+        req_json.push_str(r#"],"headers":[]}"#);
+        assert!(req_json.len() >= 4_000_000);
+        let req_msg = Message::Text(req_json.into());
+
+        #[cfg(target_os = "linux")]
+        let rss_before = read_vm_rss_bytes();
+
+        let (outcome, pending) = recorder.observe_and_prepare(&req_msg).unwrap();
+        assert_eq!(outcome, ObserveOutcome::Ignored);
+        assert!(pending.has_request());
+        assert_eq!(recorder.commit_sent_request(pending), Ok(true));
+        assert_eq!(recorder.in_flight_request_count(), 1);
+
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Some(after)) = (rss_before, read_vm_rss_bytes()) {
+            assert!(
+                after.saturating_sub(before) < 64 * 1024 * 1024,
+                "RSS spiked by {} bytes while parsing 4 MiB Request frame",
+                after.saturating_sub(before)
+            );
+        }
+
+        // A ~4 MiB Exit frame with many small objects also clears in-flight tracking without DOM allocation.
+        let mut exit_json = String::with_capacity(count * 8 + 128);
+        exit_json.push_str(
+            r#"{"_tag":"Exit","requestId":"big-req-1","exit":{"_tag":"Success","value":["#,
+        );
+        for i in 0..count {
+            if i > 0 {
+                exit_json.push(',');
+            }
+            exit_json.push_str(r#"{"a":0}"#);
+        }
+        exit_json.push_str(r#"]}}"#);
+        assert!(exit_json.len() >= 4_000_000);
+        recorder.observe_upstream(&Message::Text(exit_json.into()));
+        assert_eq!(recorder.in_flight_request_count(), 0);
+
+        // Oversized batch stops collecting immediately once the in-flight count limit is exceeded.
+        let mut limited =
+            FrameRecorder::new(vec![], vec![], None, 16, 4096).with_in_flight_limits(2, 1024);
+        let mut batch = String::from("[");
+        for i in 0..5_000 {
+            if i > 0 {
+                batch.push(',');
+            }
+            batch.push_str(&format!(r#"{{"_tag":"Request","id":"r{i}","tag":"cmd"}}"#));
+        }
+        batch.push(']');
+        let batch_msg = Message::Text(batch.into());
+        assert_eq!(
+            limited.observe_and_prepare(&batch_msg),
+            Err(InFlightLimitExceeded::Count { limit: 2 })
+        );
+        assert_eq!(limited.in_flight_request_count(), 0);
     }
 }

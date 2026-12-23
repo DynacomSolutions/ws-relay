@@ -603,6 +603,157 @@ async fn stalled_replay_timeout_marks_rpc_request_orphaned_and_closes_client_wit
 }
 
 #[tokio::test]
+async fn replay_timeout_preserves_buffered_non_rpc_frame_for_next_reconnect() {
+    use clap::Parser;
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--max-buffer-bytes",
+        "33554432",
+        "--ws-connect-timeout-ms",
+        "400",
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (done, rx) = watch::channel(false);
+    let task = tokio::spawn(serve(cfg, front, rx));
+
+    let (client, backend) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{front_addr}/ws")),
+        async { tokio_tungstenite::accept_async(back_listener.accept().await.unwrap().0).await }
+    );
+    let (mut client, _) = client.unwrap();
+    let mut backend = backend.unwrap();
+
+    // Trigger handover via 1012.
+    backend
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "rolling restart".into(),
+        })))
+        .await
+        .unwrap();
+
+    // Accept TCP for the second upstream, hold handshake while client buffers enough non-RPC
+    // frames to fill the kernel TCP send buffer so replay_and_flush stalls and hits timeout_at.
+    let (sock2, _) = tokio::time::timeout(Duration::from_secs(2), back_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let total_frames = 16usize;
+    let pad = "p".repeat(900_000);
+    for i in 0..total_frames {
+        client
+            .send(Message::Text(
+                format!(r#"{{"type":"event","seq":{i},"pad":"{pad}"}}"#).into(),
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send(Message::Ping(Bytes::from_static(b"sync")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Pong(_)
+    ));
+
+    // Complete handshake on sock2, then deliberately never read so replay_and_flush stalls until
+    // ws_connect_timeout_ms cancels it mid-send.
+    let mut stalled_backend2 = tokio_tungstenite::accept_async(sock2).await.unwrap();
+
+    // After timeout_at cancels sock2, the relay must reconnect to sock3 and deliver the stalled
+    // non-RPC frame (plus all remaining buffered frames) without dropping any frame.
+    let (sock3, _) = tokio::time::timeout(Duration::from_secs(3), back_listener.accept())
+        .await
+        .expect("relay should reconnect after stalled non-RPC replay timeout")
+        .unwrap();
+    let mut backend3 = tokio_tungstenite::accept_async(sock3).await.unwrap();
+
+    // Drain any complete frames that made it into sock2's kernel buffer before cancellation.
+    let mut delivered = BTreeSet::new();
+    let mut on_backend2 = 0usize;
+    while let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(200), stalled_backend2.next()).await
+    {
+        if let Ok(val) = serde_json::from_str::<Value>(&text)
+            && let Some(seq) = val.get("seq").and_then(Value::as_u64)
+        {
+            delivered.insert(seq as usize);
+            on_backend2 += 1;
+        }
+    }
+    assert!(
+        on_backend2 < total_frames,
+        "expected sock2 to stall before receiving all {total_frames} frames, got {on_backend2}"
+    );
+
+    // Send a sentinel frame from client after reconnect so we know when backend3 has received
+    // everything that was buffered.
+    client
+        .send(Message::Text(r#"{"type":"sentinel"}"#.into()))
+        .await
+        .unwrap();
+
+    let mut on_backend3 = 0usize;
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(3), backend3.next())
+            .await
+            .expect("backend3 should receive remaining buffered frames and sentinel")
+            .expect("backend3 stream open")
+            .expect("valid ws frame");
+        if let Message::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text).unwrap();
+            if val.get("type").and_then(Value::as_str) == Some("sentinel") {
+                break;
+            }
+            if let Some(seq) = val.get("seq").and_then(Value::as_u64) {
+                delivered.insert(seq as usize);
+                on_backend3 += 1;
+            }
+        }
+    }
+
+    assert!(
+        on_backend3 > 0,
+        "expected backend3 to receive at least the stalled frame"
+    );
+    let expected: BTreeSet<usize> = (0..total_frames).collect();
+    assert_eq!(
+        delivered, expected,
+        "stalled non-RPC frame was lost across replay timeout (backend2={on_backend2}, backend3={on_backend3})"
+    );
+
+    done.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn in_flight_request_count_and_byte_caps_close_client_with_1008() {
     use clap::Parser;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;

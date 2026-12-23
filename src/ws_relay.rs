@@ -806,24 +806,24 @@ async fn run_relay_session(
                             return;
                         }
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
-                            let outcome = recorder.observe(&msg);
-                            if outcome == ObserveOutcome::Ignored
-                                && let Err(err) = recorder.check_in_flight_limit(&msg)
-                            {
-                                warn!(
-                                    error = %err,
-                                    upstream = %spec.redacted_uri(),
-                                    "downstream exceeded in-flight RPC request limit; closing with 1008"
-                                );
-                                let _ = downstream
-                                    .send(Message::Close(Some(CloseFrame {
-                                        code: CloseCode::Policy,
-                                        reason: "in-flight request limit exceeded".into(),
-                                    })))
-                                    .await;
-                                let _ = upstream.close(None).await;
-                                return;
-                            }
+                            let (outcome, pending_rpc) = match recorder.observe_and_prepare(&msg) {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        upstream = %spec.redacted_uri(),
+                                        "downstream exceeded in-flight RPC request limit; closing with 1008"
+                                    );
+                                    let _ = downstream
+                                        .send(Message::Close(Some(CloseFrame {
+                                            code: CloseCode::Policy,
+                                            reason: "in-flight request limit exceeded".into(),
+                                        })))
+                                        .await;
+                                    let _ = upstream.close(None).await;
+                                    return;
+                                }
+                            };
                             if let Err(err) = upstream.send(msg.clone()).await {
                                 debug!(error = %err, "upstream send failed; starting handover");
                                 if let Some(pong) = config.match_app_ping(&msg) {
@@ -842,7 +842,7 @@ async fn run_relay_session(
                                 break true;
                             }
                             if outcome == ObserveOutcome::Ignored
-                                && let Err(err) = recorder.track_sent_request(&msg)
+                                && let Err(err) = recorder.commit_sent_request(pending_rpc)
                             {
                                 warn!(
                                     error = %err,
@@ -975,6 +975,28 @@ async fn run_relay_session(
     }
 }
 
+const MAX_LOGGED_ORPHANED_IDS: usize = 10;
+const MAX_LOGGED_ORPHANED_ID_CHARS: usize = 64;
+
+fn format_orphaned_id_sample(orphaned: &[String]) -> Vec<String> {
+    orphaned
+        .iter()
+        .take(MAX_LOGGED_ORPHANED_IDS)
+        .map(|id| {
+            let mut chars = id.chars();
+            let prefix: String = chars
+                .by_ref()
+                .take(MAX_LOGGED_ORPHANED_ID_CHARS - 3)
+                .collect();
+            if chars.clone().nth(3).is_some() {
+                format!("{prefix}...")
+            } else {
+                id.clone()
+            }
+        })
+        .collect()
+}
+
 async fn close_if_orphaned_requests(
     downstream: &mut DownstreamWs,
     recorder: &mut FrameRecorder,
@@ -988,9 +1010,10 @@ async fn close_if_orphaned_requests(
     metrics
         .orphaned_requests_total
         .fetch_add(orphaned.len() as u64, Ordering::Relaxed);
+    let sample = format_orphaned_id_sample(&orphaned);
     warn!(
         orphaned_count = orphaned.len(),
-        orphaned_ids = ?orphaned,
+        orphaned_sample = ?sample,
         upstream = %spec.redacted_uri(),
         "upstream disconnected with orphaned in-flight RPC requests; closing downstream with 1012"
     );
@@ -1264,18 +1287,35 @@ async fn replay_and_flush(
             .await
             .map_err(ReplayFlushError::Upstream)?;
     }
-    while let Some(frame) = buffer.pop_front() {
-        // Track non-subscription RPC requests BEFORE `send().await` so if `timeout_at` cancels
-        // an in-progress write (which may have partially delivered bytes), the request is counted
-        // as orphaned and closes downstream with 1012 instead of being silently dropped.
-        let tracked_request = recorder
-            .track_sent_request(&frame)
+    while let Some(frame) = buffer.front() {
+        let pending = recorder
+            .prepare_sent_request(frame)
             .map_err(ReplayFlushError::InFlightLimitExceeded)?;
-        if let Err(err) = upstream.send(frame.clone()).await {
-            if !tracked_request {
-                buffer.push_front(frame);
-            }
-            return Err(ReplayFlushError::Upstream(err));
+        if pending.has_request() {
+            // Track non-subscription RPC requests and remove them from the buffer BEFORE
+            // `send().await` so if `timeout_at` cancels an in-progress write (which may have
+            // partially delivered bytes), the request is never replayed a second time and is
+            // counted as orphaned to close downstream with 1012.
+            let frame = buffer.pop_front().expect("front frame just checked");
+            recorder
+                .commit_sent_request(pending)
+                .map_err(ReplayFlushError::InFlightLimitExceeded)?;
+            upstream
+                .send(frame)
+                .await
+                .map_err(ReplayFlushError::Upstream)?;
+        } else {
+            // Untracked (non-RPC) frames remain at the front of the buffer until `send().await`
+            // succeeds so cancellation by `timeout_at` preserves them for the next reconnect.
+            let frame = frame.clone();
+            upstream
+                .send(frame)
+                .await
+                .map_err(ReplayFlushError::Upstream)?;
+            let _ = buffer.pop_front();
+            let _ = recorder
+                .commit_sent_request(pending)
+                .map_err(ReplayFlushError::InFlightLimitExceeded)?;
         }
     }
     Ok(())
@@ -1747,5 +1787,22 @@ mod tests {
         backoff.on_disconnect(Duration::from_secs(5));
         assert!(!backoff.should_sleep_before_first_attempt());
         assert_eq!(backoff.next_delay(), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn format_orphaned_id_sample_caps_count_and_truncates_long_ids() {
+        let mut ids: Vec<String> = (0..15).map(|i| format!("req-{i}")).collect();
+        ids[0] = "a".repeat(64);
+        ids[1] = "b".repeat(120);
+        ids[2] = "é".repeat(80);
+
+        let sample = format_orphaned_id_sample(&ids);
+        assert_eq!(sample.len(), MAX_LOGGED_ORPHANED_IDS);
+        assert_eq!(sample[0], "a".repeat(64));
+        assert_eq!(sample[1], format!("{}...", "b".repeat(61)));
+        assert_eq!(sample[1].chars().count(), MAX_LOGGED_ORPHANED_ID_CHARS);
+        assert_eq!(sample[2], format!("{}...", "é".repeat(61)));
+        assert_eq!(sample[2].chars().count(), MAX_LOGGED_ORPHANED_ID_CHARS);
+        assert_eq!(sample[9], "req-9");
     }
 }
