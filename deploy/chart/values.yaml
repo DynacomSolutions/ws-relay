@@ -33,6 +33,13 @@ reconnectTimeoutMs: 30000
 
 httpRetryAttempts: 3
 httpRetryDelayMs: 50
+httpRetryMaxBodyBytes: 1048576
+httpRetryTotalBudgetBytes: 8388608
+
+maxConnections: 512
+httpHeaderTimeoutMs: 15000
+httpMaxHeaderBytes: 32768
+shutdownDrainTimeoutMs: 10000
 
 healthPath: "/healthz"
 readyPath: "/readyz"

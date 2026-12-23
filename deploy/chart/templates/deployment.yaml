@@ -79,6 +79,18 @@ spec:
               value: {{ int64 .Values.httpRetryAttempts | quote }}
             - name: WS_RELAY_HTTP_RETRY_DELAY_MS
               value: {{ int64 .Values.httpRetryDelayMs | quote }}
+            - name: WS_RELAY_MAX_HTTP_RETRY_BODY_BYTES
+              value: {{ int64 .Values.httpRetryMaxBodyBytes | quote }}
+            - name: WS_RELAY_MAX_TOTAL_HTTP_RETRY_BODY_BYTES
+              value: {{ int64 .Values.httpRetryTotalBudgetBytes | quote }}
+            - name: WS_RELAY_MAX_CONNECTIONS
+              value: {{ int64 .Values.maxConnections | quote }}
+            - name: WS_RELAY_HTTP_HEADER_READ_TIMEOUT_MS
+              value: {{ int64 .Values.httpHeaderTimeoutMs | quote }}
+            - name: WS_RELAY_HTTP_MAX_BUF_BYTES
+              value: {{ int64 .Values.httpMaxHeaderBytes | quote }}
+            - name: WS_RELAY_SHUTDOWN_DRAIN_TIMEOUT_MS
+              value: {{ int64 .Values.shutdownDrainTimeoutMs | quote }}
             - name: WS_RELAY_HEALTH_PATH
               value: {{ .Values.healthPath | quote }}
             - name: WS_RELAY_READY_PATH
