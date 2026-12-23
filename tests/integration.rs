@@ -162,6 +162,7 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec!["json:type=subscribe".to_string()],
         unrecord_match: vec!["json:type=unsubscribe".to_string()],
@@ -170,11 +171,18 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 256,
         max_buffer_bytes: 1_048_576,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 20,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -395,6 +403,7 @@ async fn http_sse_streaming_and_health_endpoints_work() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -403,11 +412,18 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -564,6 +580,7 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -572,11 +589,18 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -721,6 +745,7 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -729,11 +754,18 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -815,6 +847,7 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -823,11 +856,18 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -1024,6 +1064,7 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1032,11 +1073,18 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -1102,6 +1150,7 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1110,11 +1159,18 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 30_000,
@@ -1209,6 +1265,7 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1217,11 +1274,18 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 16,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 1_000,
@@ -1325,6 +1389,7 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1333,11 +1398,18 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -1481,6 +1553,7 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
 
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1489,11 +1562,18 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -1765,6 +1845,7 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -1773,11 +1854,18 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -2069,6 +2157,7 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -2077,11 +2166,18 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 30_000,
@@ -2240,6 +2336,7 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
     let relay_addr = relay_listener.local_addr().unwrap();
     let cli = Config {
         listen: relay_addr,
+        health_listen: None,
         upstream: format!("http://{upstream_addr}"),
         record_match: vec![],
         unrecord_match: vec![],
@@ -2248,11 +2345,18 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
         max_recorded_bytes: 262_144,
         max_buffer_frames: 16,
         max_buffer_bytes: 65_536,
+        max_total_buffer_bytes: 33_554_432,
         max_ws_message_bytes: 4_194_304,
         max_ws_frame_bytes: 4_194_304,
         max_inflight_requests: 1024,
         max_inflight_request_bytes: 262_144,
         max_http_retry_body_bytes: 1_048_576,
+        max_total_http_retry_body_bytes: 8_388_608,
+        max_connections: 2_048,
+        http_header_read_timeout_ms: 15_000,
+        http_max_buf_bytes: 32_768,
+        http_body_read_timeout_ms: 15_000,
+        shutdown_drain_timeout_ms: 10_000,
         reconnect_initial_ms: 25,
         reconnect_max_ms: 100,
         reconnect_timeout_ms: 5_000,
@@ -2960,6 +3064,310 @@ async fn default_ws_frame_limit_allows_unfragmented_1500kib_upstream_snapshot() 
 
     let _ = client.close(None).await;
     let _ = backend.close(None).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn large_ws_messages_pass_bidirectionally_and_oversized_frames_rejected() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let max_ws_bytes = 1_572_864; // 1.5 MiB cap so 512 KiB and 1 MiB pass while 2 MiB is rejected.
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--max-ws-message-bytes",
+        &max_ws_bytes.to_string(),
+        "--max-ws-frame-bytes",
+        &max_ws_bytes.to_string(),
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let (client_res, backend_res) = tokio::join!(
+        tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws")),
+        async {
+            let (stream, _) = upstream_listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await
+        }
+    );
+    let (mut client, _) = client_res.unwrap();
+    let mut backend = backend_res.unwrap();
+
+    // 512 KiB and 1 MiB messages pass cleanly in both directions without dropping or reconnecting.
+    for (label, size) in [("512 KiB", 512 * 1024), ("1 MiB", 1024 * 1024)] {
+        let up_payload = "u".repeat(size);
+        backend
+            .send(Message::Text(up_payload.clone().into()))
+            .await
+            .unwrap();
+        let recv_client = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label} upstream->client message"))
+            .expect("client stream open")
+            .expect("valid ws frame");
+        assert_eq!(recv_client, Message::Text(up_payload.into()));
+
+        let down_payload = vec![0xABu8; size];
+        client
+            .send(Message::Binary(down_payload.clone().into()))
+            .await
+            .unwrap();
+        let recv_backend = tokio::time::timeout(Duration::from_secs(3), backend.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label} client->upstream message"))
+            .expect("backend stream open")
+            .expect("valid ws frame");
+        assert_eq!(recv_backend, Message::Binary(down_payload.into()));
+    }
+
+    let (_, metrics) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        metrics.contains("ws_relay_upstream_reconnects_total 0"),
+        "expected zero reconnects after bidirectional large frames, got:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("ws_relay_active_websockets 1"),
+        "expected session to stay open after bidirectional large frames, got:\n{metrics}"
+    );
+
+    // Oversized frame (> max_ws_message_bytes) is rejected cleanly with 1009 (CloseCode::Size).
+    let oversized = "x".repeat(max_ws_bytes + 64 * 1024);
+    client.send(Message::Text(oversized.into())).await.unwrap();
+    let close_msg = tokio::time::timeout(Duration::from_secs(3), client.next())
+        .await
+        .expect("timed out waiting for 1009 close frame")
+        .expect("client stream yielded close")
+        .expect("valid close frame");
+    match close_msg {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Size),
+        other => panic!("expected Close(1009) for oversized frame, got {other:?}"),
+    }
+
+    let _ = backend.close(None).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_releases_on_flush() {
+    use clap::Parser;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--max-buffer-frames",
+        "64",
+        "--max-buffer-bytes",
+        "65536",
+        "--max-total-buffer-bytes",
+        "16384",
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-max-ms",
+        "50",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    // Phase 1: open 4 WebSocket sessions.
+    let mut clients = Vec::new();
+    let mut backends = Vec::new();
+    for _ in 0..4 {
+        let (c_res, b_res) = tokio::join!(
+            tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws")),
+            async {
+                let (stream, _) = upstream_listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(stream).await
+            }
+        );
+        clients.push(c_res.unwrap().0);
+        backends.push(b_res.unwrap());
+    }
+
+    // Trigger upstream outage by closing all 4 backends with 1012 and dropping the listener.
+    for mut backend in backends {
+        let _ = backend
+            .close(Some(CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Restart,
+                reason: "rolling restart".into(),
+            }))
+            .await;
+    }
+    drop(upstream_listener);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Each of the 4 sessions sends 3 x 4096 B frames (48 KiB total > 16 KiB global budget).
+    let frame_4k = "b".repeat(4096);
+    for (idx, client) in clients.iter_mut().enumerate() {
+        for seq in 0..3 {
+            let mut payload = format!("{idx}:{seq}:");
+            payload.push_str(&frame_4k[payload.len()..]);
+            client.send(Message::Text(payload.into())).await.unwrap();
+        }
+    }
+
+    // Wait for drops to be recorded on /metrics (at least 8 of 12 frames must be dropped).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let drops = loop {
+        let (_, metrics) = http_get(relay_addr, "/metrics").await;
+        let val = metrics
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ws_relay_buffered_drops_total ")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        if val >= 8 {
+            break val;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected ws_relay_buffered_drops_total >= 8, got {val}\n{metrics}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        drops >= 8,
+        "expected at least 8 drops under 16 KiB global budget, got {drops}"
+    );
+
+    // Phase 2: bring upstream back on the same address and count flushed frames.
+    let rebind_listener = TcpListener::bind(upstream_addr).await.unwrap();
+    let flushed_count = Arc::new(AtomicUsize::new(0));
+    let mut backend_tasks = Vec::new();
+    for _ in 0..4 {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), rebind_listener.accept())
+            .await
+            .expect("timed out waiting for session reconnect")
+            .unwrap();
+        let flushed = Arc::clone(&flushed_count);
+        backend_tasks.push(tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(250), ws.next()).await
+            {
+                if let Message::Text(text) = msg {
+                    if text.len() == 4096 {
+                        flushed.fetch_add(1, Ordering::Relaxed);
+                    } else if text == "ping-after-flush" {
+                        ws.send(Message::Text("pong-after-flush".into()))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            ws
+        }));
+    }
+
+    // Wait briefly for buffered frames to flush, then send a sentinel on each client.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for client in &mut clients {
+        client
+            .send(Message::Text("ping-after-flush".into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .expect("timed out waiting for pong-after-flush")
+            .expect("client open")
+            .expect("valid frame");
+        assert_eq!(reply, Message::Text("pong-after-flush".into()));
+    }
+
+    let mut reconnected_backends = Vec::new();
+    for task in backend_tasks {
+        reconnected_backends.push(task.await.unwrap());
+    }
+    let total_flushed = flushed_count.load(Ordering::Relaxed);
+    assert!(
+        total_flushed <= 4,
+        "global 16 KiB cap must allow at most 4 x 4 KiB frames, flushed {total_flushed}"
+    );
+    assert!(
+        total_flushed >= 1,
+        "expected at least 1 buffered frame to flush, got {total_flushed}"
+    );
+
+    // Phase 3: trigger a second handover on session 0 to verify budget was released after flush.
+    let mut b0 = reconnected_backends.remove(0);
+    let _ = b0
+        .close(Some(CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Restart,
+            reason: "second restart".into(),
+        }))
+        .await;
+    drop(rebind_listener);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Buffer 4 x 4 KiB frames (full 16 KiB global budget) on session 0; all 4 must fit if released.
+    for seq in 0..4 {
+        let mut payload = format!("round2:{seq}:");
+        payload.push_str(&frame_4k[payload.len()..]);
+        clients[0]
+            .send(Message::Text(payload.into()))
+            .await
+            .unwrap();
+    }
+
+    let rebind_listener_2 = TcpListener::bind(upstream_addr).await.unwrap();
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(3), rebind_listener_2.accept())
+        .await
+        .expect("timed out waiting for round 2 reconnect")
+        .unwrap();
+    let mut b0_round2 = tokio_tungstenite::accept_async(stream).await.unwrap();
+    let mut round2_received = 0usize;
+    for _ in 0..4 {
+        let msg = tokio::time::timeout(Duration::from_secs(3), b0_round2.next())
+            .await
+            .expect("timed out waiting for round 2 flushed frame")
+            .expect("backend open")
+            .expect("valid frame");
+        if let Message::Text(text) = msg
+            && text.starts_with("round2:")
+            && text.len() == 4096
+        {
+            round2_received += 1;
+        }
+    }
+    assert_eq!(
+        round2_received, 4,
+        "full 16 KiB budget should be available again after round 1 flush"
+    );
+
+    for mut client in clients {
+        let _ = client.close(None).await;
+    }
+    for mut backend in reconnected_backends {
+        let _ = backend.close(None).await;
+    }
+    let _ = b0_round2.close(None).await;
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }

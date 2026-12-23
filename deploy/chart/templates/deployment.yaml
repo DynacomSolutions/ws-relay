@@ -1,3 +1,12 @@
+{{- $drainTimeoutMs := int64 .Values.shutdownDrainTimeoutMs -}}
+{{- $gracePeriodSec := int64 .Values.terminationGracePeriodSeconds -}}
+{{- if le (mul $gracePeriodSec 1000) $drainTimeoutMs -}}
+{{- fail (printf "terminationGracePeriodSeconds (%ds) must be greater than shutdownDrainTimeoutMs (%dms)" $gracePeriodSec $drainTimeoutMs) -}}
+{{- end -}}
+{{- $healthPort := int64 .Values.healthPort -}}
+{{- if eq $healthPort 8080 -}}
+{{- fail "healthPort must not equal the main listener port (8080)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,6 +58,8 @@ spec:
               value: {{ .Values.logLevel | quote }}
             - name: WS_RELAY_LISTEN
               value: "0.0.0.0:8080"
+            - name: WS_RELAY_HEALTH_LISTEN
+              value: {{ printf "0.0.0.0:%d" (int64 .Values.healthPort) | quote }}
             - name: WS_RELAY_UPSTREAM
               value: {{ .Values.upstream | quote }}
             {{- if .Values.recordMatch }}
@@ -69,6 +80,12 @@ spec:
               value: {{ int64 .Values.maxBufferFrames | quote }}
             - name: WS_RELAY_MAX_BUFFER_BYTES
               value: {{ int64 .Values.maxBufferBytes | quote }}
+            - name: WS_RELAY_MAX_TOTAL_BUFFER_BYTES
+              value: {{ int64 .Values.maxTotalBufferBytes | quote }}
+            - name: WS_RELAY_MAX_WS_MESSAGE_BYTES
+              value: {{ int64 .Values.maxWsMessageBytes | quote }}
+            - name: WS_RELAY_MAX_WS_FRAME_BYTES
+              value: {{ int64 .Values.maxWsFrameBytes | quote }}
             - name: WS_RELAY_RECONNECT_INITIAL_MS
               value: {{ int64 .Values.reconnectInitialMs | quote }}
             - name: WS_RELAY_RECONNECT_MAX_MS
@@ -79,6 +96,20 @@ spec:
               value: {{ int64 .Values.httpRetryAttempts | quote }}
             - name: WS_RELAY_HTTP_RETRY_DELAY_MS
               value: {{ int64 .Values.httpRetryDelayMs | quote }}
+            - name: WS_RELAY_MAX_HTTP_RETRY_BODY_BYTES
+              value: {{ int64 .Values.httpRetryMaxBodyBytes | quote }}
+            - name: WS_RELAY_MAX_TOTAL_HTTP_RETRY_BODY_BYTES
+              value: {{ int64 .Values.httpRetryTotalBudgetBytes | quote }}
+            - name: WS_RELAY_MAX_CONNECTIONS
+              value: {{ int64 .Values.maxConnections | quote }}
+            - name: WS_RELAY_HTTP_HEADER_READ_TIMEOUT_MS
+              value: {{ int64 .Values.httpHeaderTimeoutMs | quote }}
+            - name: WS_RELAY_HTTP_MAX_BUF_BYTES
+              value: {{ int64 .Values.httpMaxHeaderBytes | quote }}
+            - name: WS_RELAY_HTTP_BODY_READ_TIMEOUT_MS
+              value: {{ int64 .Values.httpBodyReadTimeoutMs | quote }}
+            - name: WS_RELAY_SHUTDOWN_DRAIN_TIMEOUT_MS
+              value: {{ int64 .Values.shutdownDrainTimeoutMs | quote }}
             - name: WS_RELAY_HEALTH_PATH
               value: {{ .Values.healthPath | quote }}
             - name: WS_RELAY_READY_PATH
@@ -115,10 +146,13 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            - name: health
+              containerPort: {{ int64 .Values.healthPort }}
+              protocol: TCP
           livenessProbe:
             httpGet:
               path: {{ .Values.healthPath }}
-              port: http
+              port: health
             initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
             periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
@@ -126,7 +160,7 @@ spec:
           readinessProbe:
             httpGet:
               path: {{ .Values.readyPath }}
-              port: http
+              port: health
             initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
             periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}

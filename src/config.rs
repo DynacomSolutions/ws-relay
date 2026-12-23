@@ -8,6 +8,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::recorder::{AppPingMatcher, AppPingPongConfig, FrameMatcher};
 
+/// Minimum HTTP/1 buffer size accepted by hyper's `http1::Builder::max_buf_size`.
+pub const MIN_HTTP_MAX_BUF_BYTES: usize = 8_192;
+
 /// Lightweight native Rust WebSocket and HTTP relay for zero-downtime backend rollouts.
 #[derive(Debug, Clone, Parser)]
 #[command(name = "ws-relay", version, about)]
@@ -15,6 +18,11 @@ pub struct Config {
     /// Listen address for incoming HTTP and WebSocket connections.
     #[arg(long, env = "WS_RELAY_LISTEN", default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
+
+    /// Optional dedicated listen address for `/healthz` and `/readyz` probes.
+    /// When set, probes on this port cannot be starved by client traffic on `--listen`.
+    #[arg(long, env = "WS_RELAY_HEALTH_LISTEN")]
+    pub health_listen: Option<SocketAddr>,
 
     /// Upstream HTTP base URL (for example http://127.0.0.1:3000).
     #[arg(long, env = "WS_RELAY_UPSTREAM")]
@@ -54,9 +62,17 @@ pub struct Config {
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_FRAMES", default_value_t = 256)]
     pub max_buffer_frames: usize,
 
-    /// Maximum total bytes buffered during an upstream handover.
+    /// Maximum total bytes buffered during an upstream handover per WebSocket connection.
     #[arg(long, env = "WS_RELAY_MAX_BUFFER_BYTES", default_value_t = 1_048_576)]
     pub max_buffer_bytes: usize,
+
+    /// Maximum total bytes buffered across all concurrent WebSocket handover buffers.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_TOTAL_BUFFER_BYTES",
+        default_value_t = 33_554_432
+    )]
+    pub max_total_buffer_bytes: usize,
 
     /// Maximum WebSocket message size in bytes enforced on both downstream and upstream sockets.
     #[arg(
@@ -90,6 +106,46 @@ pub struct Config {
         default_value_t = 1_048_576
     )]
     pub max_http_retry_body_bytes: usize,
+
+    /// Maximum total bytes buffered across all concurrent HTTP retry-body buffers.
+    #[arg(
+        long,
+        env = "WS_RELAY_MAX_TOTAL_HTTP_RETRY_BODY_BYTES",
+        default_value_t = 8_388_608
+    )]
+    pub max_total_http_retry_body_bytes: usize,
+
+    /// Maximum number of concurrent downstream TCP connections accepted by the relay.
+    #[arg(long, env = "WS_RELAY_MAX_CONNECTIONS", default_value_t = 256)]
+    pub max_connections: usize,
+
+    /// Timeout in milliseconds for reading HTTP/1 request headers from downstream clients.
+    #[arg(
+        long,
+        env = "WS_RELAY_HTTP_HEADER_READ_TIMEOUT_MS",
+        default_value_t = 15_000
+    )]
+    pub http_header_read_timeout_ms: u64,
+
+    /// Maximum HTTP/1 read buffer size in bytes per downstream connection (minimum 8192).
+    #[arg(long, env = "WS_RELAY_HTTP_MAX_BUF_BYTES", default_value_t = 32_768)]
+    pub http_max_buf_bytes: usize,
+
+    /// Timeout in milliseconds for reading buffered HTTP request/response bodies.
+    #[arg(
+        long,
+        env = "WS_RELAY_HTTP_BODY_READ_TIMEOUT_MS",
+        default_value_t = 15_000
+    )]
+    pub http_body_read_timeout_ms: u64,
+
+    /// Maximum time in milliseconds to drain active connections on SIGTERM before aborting them.
+    #[arg(
+        long,
+        env = "WS_RELAY_SHUTDOWN_DRAIN_TIMEOUT_MS",
+        default_value_t = 10_000
+    )]
+    pub shutdown_drain_timeout_ms: u64,
 
     /// Initial backoff delay in milliseconds when reconnecting upstream.
     #[arg(long, env = "WS_RELAY_RECONNECT_INITIAL_MS", default_value_t = 25)]
@@ -343,11 +399,18 @@ pub struct RuntimeConfig {
     pub max_recorded_bytes: usize,
     pub max_buffer_frames: usize,
     pub max_buffer_bytes: usize,
+    pub max_total_buffer_bytes: usize,
     pub max_ws_message_bytes: usize,
     pub max_ws_frame_bytes: usize,
     pub max_inflight_requests: usize,
     pub max_inflight_request_bytes: usize,
     pub max_http_retry_body_bytes: usize,
+    pub max_total_http_retry_body_bytes: usize,
+    pub max_connections: usize,
+    pub http_header_read_timeout: Duration,
+    pub http_max_buf_bytes: usize,
+    pub http_body_read_timeout: Duration,
+    pub shutdown_drain_timeout: Duration,
     pub reconnect_initial: Duration,
     pub reconnect_max: Duration,
     pub reconnect_timeout: Duration,
@@ -515,6 +578,23 @@ impl RuntimeConfig {
             })
         };
 
+        if cfg.max_total_buffer_bytes == 0 {
+            return Err("--max-total-buffer-bytes must be greater than 0".into());
+        }
+        if cfg.max_connections == 0 {
+            return Err("--max-connections must be at least 1".into());
+        }
+        if cfg.max_connections > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(format!(
+                "--max-connections must not exceed {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            ));
+        }
+        if cfg.http_max_buf_bytes < MIN_HTTP_MAX_BUF_BYTES {
+            return Err(format!(
+                "--http-max-buf-bytes must be at least {MIN_HTTP_MAX_BUF_BYTES}"
+            ));
+        }
         if cfg.max_ws_message_bytes == 0 {
             return Err("--max-ws-message-bytes must be greater than 0".into());
         }
@@ -547,11 +627,18 @@ impl RuntimeConfig {
             max_recorded_bytes: cfg.max_recorded_bytes,
             max_buffer_frames: cfg.max_buffer_frames,
             max_buffer_bytes: cfg.max_buffer_bytes,
+            max_total_buffer_bytes: cfg.max_total_buffer_bytes,
             max_ws_message_bytes: cfg.max_ws_message_bytes,
             max_ws_frame_bytes: cfg.max_ws_frame_bytes,
             max_inflight_requests: cfg.max_inflight_requests,
             max_inflight_request_bytes: cfg.max_inflight_request_bytes,
             max_http_retry_body_bytes: cfg.max_http_retry_body_bytes,
+            max_total_http_retry_body_bytes: cfg.max_total_http_retry_body_bytes,
+            max_connections: cfg.max_connections,
+            http_header_read_timeout: Duration::from_millis(cfg.http_header_read_timeout_ms.max(1)),
+            http_max_buf_bytes: cfg.http_max_buf_bytes,
+            http_body_read_timeout: Duration::from_millis(cfg.http_body_read_timeout_ms.max(1)),
+            shutdown_drain_timeout: Duration::from_millis(cfg.shutdown_drain_timeout_ms.max(1)),
             reconnect_initial: Duration::from_millis(cfg.reconnect_initial_ms.max(1)),
             reconnect_max: Duration::from_millis(
                 cfg.reconnect_max_ms.max(cfg.reconnect_initial_ms.max(1)),
@@ -740,6 +827,71 @@ mod tests {
                 "expected invalid --hold-cache-path '{bad_path}' to fail"
             );
         }
+    }
+
+    #[test]
+    fn http_bounds_and_drain_config_defaults_and_validation() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+        let parsed_default = Config::parse_from(base);
+        assert!(parsed_default.health_listen.is_none());
+        let cfg = RuntimeConfig::from_config(&parsed_default).unwrap();
+        assert_eq!(cfg.max_connections, 256);
+        assert_eq!(cfg.max_total_buffer_bytes, 33_554_432);
+        assert_eq!(cfg.http_header_read_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.http_max_buf_bytes, 32_768);
+        assert_eq!(cfg.http_body_read_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.max_total_http_retry_body_bytes, 8_388_608);
+        assert_eq!(cfg.shutdown_drain_timeout, Duration::from_secs(10));
+
+        let parsed_health =
+            Config::parse_from(base.into_iter().chain(["--health-listen", "0.0.0.0:8081"]));
+        assert_eq!(
+            parsed_health.health_listen,
+            Some("0.0.0.0:8081".parse().unwrap())
+        );
+
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter().chain(["--max-total-buffer-bytes", "0"]),
+            ))
+            .is_err()
+        );
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter().chain(["--max-connections", "0"]),
+            ))
+            .is_err()
+        );
+        assert!(
+            RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter().chain(["--http-max-buf-bytes", "4096"]),
+            ))
+            .is_err()
+        );
+        let custom = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--max-total-buffer-bytes",
+            "4194304",
+            "--max-connections",
+            "64",
+            "--http-header-read-timeout-ms",
+            "2500",
+            "--http-max-buf-bytes",
+            "16384",
+            "--http-body-read-timeout-ms",
+            "3000",
+            "--max-total-http-retry-body-bytes",
+            "524288",
+            "--shutdown-drain-timeout-ms",
+            "1500",
+        ])))
+        .unwrap();
+        assert_eq!(custom.max_total_buffer_bytes, 4_194_304);
+        assert_eq!(custom.max_connections, 64);
+        assert_eq!(custom.http_header_read_timeout, Duration::from_millis(2500));
+        assert_eq!(custom.http_max_buf_bytes, 16_384);
+        assert_eq!(custom.http_body_read_timeout, Duration::from_millis(3000));
+        assert_eq!(custom.max_total_http_retry_body_bytes, 524_288);
+        assert_eq!(custom.shutdown_drain_timeout, Duration::from_millis(1500));
     }
 
     #[test]

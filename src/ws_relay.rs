@@ -29,7 +29,9 @@ use tracing::{debug, info, warn};
 use crate::config::{RuntimeConfig, WsTicketMintConfig};
 use crate::http_proxy::{RemintError, remint_ws_ticket_once};
 use crate::metrics::Metrics;
-use crate::recorder::{FrameBuffer, FrameRecorder, InFlightLimitExceeded, ObserveOutcome};
+use crate::recorder::{
+    FrameBuffer, FrameRecorder, GlobalHandoverBufferBudget, InFlightLimitExceeded, ObserveOutcome,
+};
 use crate::ticket_store::{TicketLease, WsTicketStore, extract_query_param, replace_query_param};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -269,12 +271,14 @@ pub fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
     has_upgrade_ws && has_connection_upgrade
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_websocket_upgrade(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
     config: Arc<RuntimeConfig>,
     metrics: Arc<Metrics>,
     ticket_store: Option<Arc<WsTicketStore>>,
+    handover_buffer_budget: Arc<GlobalHandoverBufferBudget>,
     shutdown: watch::Receiver<bool>,
     drain_guard: mpsc::Sender<()>,
 ) -> Response<ProxyBody> {
@@ -366,8 +370,16 @@ pub async fn handle_websocket_upgrade(
                     Some(ws_config),
                 )
                 .await;
-                run_relay_session(downstream_ws, upstream_ws, spec, config, metrics, shutdown)
-                    .await;
+                run_relay_session(
+                    downstream_ws,
+                    upstream_ws,
+                    spec,
+                    config,
+                    metrics,
+                    handover_buffer_budget,
+                    shutdown,
+                )
+                .await;
             }
             Err(err) => {
                 warn!(error = %err, "downstream websocket upgrade failed");
@@ -743,6 +755,7 @@ async fn run_relay_session(
     spec: UpstreamConnectSpec,
     config: Arc<RuntimeConfig>,
     metrics: Arc<Metrics>,
+    handover_buffer_budget: Arc<GlobalHandoverBufferBudget>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _guard = ActiveWsGuard::new(Arc::clone(&metrics));
@@ -757,7 +770,11 @@ async fn run_relay_session(
         config.max_inflight_requests,
         config.max_inflight_request_bytes,
     );
-    let mut buffer = FrameBuffer::new(config.max_buffer_frames, config.max_buffer_bytes);
+    let mut buffer = FrameBuffer::with_global_budget(
+        config.max_buffer_frames,
+        config.max_buffer_bytes,
+        handover_buffer_budget,
+    );
     let mut backoff = ReconnectBackoff::new(
         config.reconnect_initial,
         config.reconnect_max,

@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -19,10 +19,92 @@ use tracing::{debug, warn};
 use crate::config::{HoldCacheConfig, RuntimeConfig, WsTicketMintConfig};
 use crate::hold_cache::{HoldCacheKey, HoldCacheStore, filter_options_cache_headers};
 use crate::metrics::Metrics;
+use crate::recorder::GlobalHandoverBufferBudget;
 use crate::ticket_store::{MintCredential, WsTicketStore, extract_ticket_from_json};
 use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade, redact_uri};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+/// Shared byte budget bounding total memory held across all concurrent HTTP retry-body buffers.
+#[derive(Debug)]
+pub struct RetryBodyBudget {
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+}
+
+impl RetryBodyBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn available(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_bytes())
+    }
+}
+
+/// RAII reservation against a [`RetryBodyBudget`] that releases its bytes on drop.
+#[derive(Debug)]
+struct RetryBodyReservation {
+    budget: Arc<RetryBodyBudget>,
+    reserved: usize,
+}
+
+impl RetryBodyReservation {
+    fn new(budget: Arc<RetryBodyBudget>) -> Self {
+        Self {
+            budget,
+            reserved: 0,
+        }
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let mut current = self.budget.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(additional) else {
+                return false;
+            };
+            if next > self.budget.max_bytes {
+                return false;
+            }
+            match self.budget.used_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.reserved += additional;
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for RetryBodyReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.budget
+                .used_bytes
+                .fetch_sub(self.reserved, Ordering::Release);
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_request(
@@ -32,6 +114,8 @@ pub async fn handle_request(
     metrics: Arc<Metrics>,
     ticket_store: Option<Arc<WsTicketStore>>,
     hold_cache: Option<Arc<HoldCacheStore>>,
+    retry_body_budget: Arc<RetryBodyBudget>,
+    handover_buffer_budget: Arc<GlobalHandoverBufferBudget>,
     shutdown: watch::Receiver<bool>,
     drain_guard: mpsc::Sender<()>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
@@ -61,6 +145,7 @@ pub async fn handle_request(
             config,
             metrics,
             ticket_store,
+            handover_buffer_budget,
             shutdown,
             drain_guard,
         )
@@ -74,12 +159,13 @@ pub async fn handle_request(
         &metrics,
         ticket_store,
         hold_cache,
+        &retry_body_budget,
         shutdown,
     )
     .await)
 }
 
-async fn handle_readyz(
+pub(crate) async fn handle_readyz(
     config: &RuntimeConfig,
     shutdown: &watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
@@ -130,6 +216,7 @@ async fn handle_readyz(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_http_streaming(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
@@ -137,6 +224,7 @@ async fn proxy_http_streaming(
     metrics: &Metrics,
     ticket_store: Option<Arc<WsTicketStore>>,
     hold_cache: Option<Arc<HoldCacheStore>>,
+    retry_body_budget: &Arc<RetryBodyBudget>,
     shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
@@ -183,8 +271,17 @@ async fn proxy_http_streaming(
         && MintCredential::has_capturable_credential(&parts.headers)
         && should_buffer_idempotent_body(&parts.headers, &body, mint_cfg.max_response_bytes)
     {
-        return proxy_ws_ticket_mint_http(parts, body, config, mint_cfg, store, metrics, shutdown)
-            .await;
+        return proxy_ws_ticket_mint_http(
+            parts,
+            body,
+            config,
+            mint_cfg,
+            store,
+            metrics,
+            retry_body_budget,
+            shutdown,
+        )
+        .await;
     }
 
     // Idempotent methods (GET, HEAD, OPTIONS) can safely retry when a dying upstream accepts TCP
@@ -195,7 +292,8 @@ async fn proxy_http_streaming(
     if is_idempotent_method(&parts.method)
         && should_buffer_idempotent_body(&parts.headers, &body, config.max_http_retry_body_bytes)
     {
-        return proxy_idempotent_http(parts, body, config, metrics, shutdown).await;
+        return proxy_idempotent_http(parts, body, config, metrics, retry_body_budget, shutdown)
+            .await;
     }
 
     // For non-idempotent methods (POST/PUT/PATCH/DELETE) or oversized idempotent bodies, retrying
@@ -325,16 +423,23 @@ pub async fn remint_ws_ticket_once(
         )));
     }
 
-    let body = collect_body_bounded(resp.into_body(), mint_cfg.max_response_bytes)
-        .await
-        .map_err(|err| match err {
-            BodyCollectError::TooLarge => RemintError::NonRetryable(
-                "upstream ticket mint response exceeded byte limit".to_string(),
-            ),
-            BodyCollectError::Read(msg) => {
-                RemintError::Retryable(format!("failed reading upstream ticket mint body: {msg}"))
-            }
-        })?;
+    let body = collect_body_bounded_with_timeout(
+        resp.into_body(),
+        mint_cfg.max_response_bytes,
+        config.http_body_read_timeout,
+    )
+    .await
+    .map_err(|err| match err {
+        BodyCollectError::TooLarge | BodyCollectError::BudgetExceeded => RemintError::NonRetryable(
+            "upstream ticket mint response exceeded byte limit".to_string(),
+        ),
+        BodyCollectError::TimedOut => {
+            RemintError::Retryable("upstream ticket mint response timed out".to_string())
+        }
+        BodyCollectError::Read(msg) => {
+            RemintError::Retryable(format!("failed reading upstream ticket mint body: {msg}"))
+        }
+    })?;
 
     extract_ticket_from_json(&body, &mint_cfg.response_field_path).ok_or_else(|| {
         RemintError::NonRetryable(
@@ -343,6 +448,7 @@ pub async fn remint_ws_ticket_once(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_ws_ticket_mint_http(
     parts: http::request::Parts,
     body: Incoming,
@@ -350,11 +456,19 @@ async fn proxy_ws_ticket_mint_http(
     mint_cfg: &WsTicketMintConfig,
     store: &WsTicketStore,
     metrics: &Metrics,
+    retry_body_budget: &Arc<RetryBodyBudget>,
     shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     let redacted_uri = redact_uri(&parts.uri);
-    let body_bytes = match collect_body_bounded(body, mint_cfg.max_response_bytes).await {
-        Ok(bytes) => bytes,
+    let (body_bytes, _budget_guard) = match collect_body_with_budget(
+        body,
+        mint_cfg.max_response_bytes,
+        retry_body_budget,
+        config.http_body_read_timeout,
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(BodyCollectError::TooLarge) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(
@@ -362,15 +476,39 @@ async fn proxy_ws_ticket_mint_http(
                 max_bytes = mint_cfg.max_response_bytes,
                 "ws-ticket mint HTTP request body exceeded buffer cap"
             );
-            return text_response(
+            return text_response_close(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body too large\n".to_string(),
+            );
+        }
+        Err(BodyCollectError::BudgetExceeded) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                uri = %redacted_uri,
+                budget_bytes = retry_body_budget.max_bytes(),
+                "ws-ticket mint HTTP request body exceeded global retry buffer budget"
+            );
+            return text_response_close(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "retry body buffer budget exceeded\n".to_string(),
+            );
+        }
+        Err(BodyCollectError::TimedOut) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                uri = %redacted_uri,
+                timeout_ms = config.http_body_read_timeout.as_millis() as u64,
+                "ws-ticket mint HTTP request body read timed out"
+            );
+            return text_response_close(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out\n".to_string(),
             );
         }
         Err(BodyCollectError::Read(err)) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, uri = %redacted_uri, "failed reading ws-ticket mint request body");
-            return text_response(
+            return text_response_close(
                 StatusCode::BAD_REQUEST,
                 "invalid request body\n".to_string(),
             );
@@ -451,7 +589,13 @@ async fn proxy_ws_ticket_mint_http(
         return Response::from_parts(resp_parts, resp_body.boxed());
     }
 
-    match collect_body_bounded(resp_body, mint_cfg.max_response_bytes).await {
+    match collect_body_bounded_with_timeout(
+        resp_body,
+        mint_cfg.max_response_bytes,
+        config.http_body_read_timeout,
+    )
+    .await
+    {
         Ok(resp_bytes) => {
             if let Some(ticket) =
                 extract_ticket_from_json(&resp_bytes, &mint_cfg.response_field_path)
@@ -470,12 +614,20 @@ async fn proxy_ws_ticket_mint_http(
                     .boxed(),
             )
         }
-        Err(BodyCollectError::TooLarge) => {
+        Err(BodyCollectError::TooLarge | BodyCollectError::BudgetExceeded) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(uri = %redacted_uri, "upstream ws-ticket mint response exceeded inspection cap");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream response too large\n".to_string(),
+            )
+        }
+        Err(BodyCollectError::TimedOut) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(uri = %redacted_uri, "timed out reading upstream ws-ticket mint response");
+            text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream response timed out\n".to_string(),
             )
         }
         Err(BodyCollectError::Read(err)) => {
@@ -512,6 +664,8 @@ fn should_buffer_idempotent_body(
 #[derive(Debug)]
 enum BodyCollectError {
     TooLarge,
+    BudgetExceeded,
+    TimedOut,
     Read(String),
 }
 
@@ -534,6 +688,63 @@ where
         }
     }
     Ok(out.freeze())
+}
+
+async fn collect_body_bounded_with_timeout<B>(
+    body: B,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Bytes, BodyCollectError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, collect_body_bounded(body, max_bytes)).await {
+        Ok(res) => res,
+        Err(_) => Err(BodyCollectError::TimedOut),
+    }
+}
+
+async fn collect_body_with_budget<B>(
+    mut body: B,
+    max_bytes: usize,
+    budget: &Arc<RetryBodyBudget>,
+    timeout: Duration,
+) -> Result<(Bytes, RetryBodyReservation), BodyCollectError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let lower = body.size_hint().lower();
+    if lower > max_bytes as u64 {
+        return Err(BodyCollectError::TooLarge);
+    }
+    if lower > budget.available() as u64 {
+        return Err(BodyCollectError::BudgetExceeded);
+    }
+
+    let collect_fut = async {
+        let mut reservation = RetryBodyReservation::new(Arc::clone(budget));
+        let mut out = BytesMut::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|err| BodyCollectError::Read(err.to_string()))?;
+            if let Ok(data) = frame.into_data() {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    return Err(BodyCollectError::TooLarge);
+                }
+                if !reservation.try_reserve(data.len()) {
+                    return Err(BodyCollectError::BudgetExceeded);
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+        Ok((out.freeze(), reservation))
+    };
+
+    match tokio::time::timeout(timeout, collect_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(BodyCollectError::TimedOut),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -667,7 +878,12 @@ async fn proxy_hold_cached_http(
                         )
                         .await
                     } else {
-                        Ok(collect_body_bounded(resp_body, hc_cfg.max_response_bytes).await)
+                        Ok(collect_body_bounded_with_timeout(
+                            resp_body,
+                            hc_cfg.max_response_bytes,
+                            config.http_body_read_timeout,
+                        )
+                        .await)
                     };
 
                     match body_res {
@@ -702,13 +918,16 @@ async fn proxy_hold_cached_http(
                                     .boxed(),
                             );
                         }
-                        Ok(Err(BodyCollectError::TooLarge)) => {
+                        Ok(Err(BodyCollectError::TooLarge | BodyCollectError::BudgetExceeded)) => {
                             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
                             warn!(uri = %redacted_uri, "upstream hold-cache response exceeded size cap");
                             return text_response(
                                 StatusCode::BAD_GATEWAY,
                                 "upstream response too large\n".to_string(),
                             );
+                        }
+                        Ok(Err(BodyCollectError::TimedOut)) => {
+                            last_err = "timed out reading upstream response body".to_string();
                         }
                         Ok(Err(BodyCollectError::Read(err))) => {
                             last_err = format!("failed reading upstream response body: {err}");
@@ -801,11 +1020,19 @@ async fn proxy_idempotent_http(
     body: Incoming,
     config: &RuntimeConfig,
     metrics: &Metrics,
+    retry_body_budget: &Arc<RetryBodyBudget>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     let redacted_uri = redact_uri(&parts.uri);
-    let body_bytes = match collect_body_bounded(body, config.max_http_retry_body_bytes).await {
-        Ok(bytes) => bytes,
+    let (body_bytes, _budget_guard) = match collect_body_with_budget(
+        body,
+        config.max_http_retry_body_bytes,
+        retry_body_budget,
+        config.http_body_read_timeout,
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(BodyCollectError::TooLarge) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(
@@ -813,15 +1040,39 @@ async fn proxy_idempotent_http(
                 max_bytes = config.max_http_retry_body_bytes,
                 "idempotent HTTP request body exceeded retry buffer cap"
             );
-            return text_response(
+            return text_response_close(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body too large\n".to_string(),
+            );
+        }
+        Err(BodyCollectError::BudgetExceeded) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                uri = %redacted_uri,
+                budget_bytes = retry_body_budget.max_bytes(),
+                "idempotent HTTP request body exceeded global retry buffer budget"
+            );
+            return text_response_close(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "retry body buffer budget exceeded\n".to_string(),
+            );
+        }
+        Err(BodyCollectError::TimedOut) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                uri = %redacted_uri,
+                timeout_ms = config.http_body_read_timeout.as_millis() as u64,
+                "idempotent HTTP request body read timed out"
+            );
+            return text_response_close(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out\n".to_string(),
             );
         }
         Err(BodyCollectError::Read(err)) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, uri = %redacted_uri, "failed reading downstream HTTP request body");
-            return text_response(
+            return text_response_close(
                 StatusCode::BAD_REQUEST,
                 "invalid request body\n".to_string(),
             );
@@ -1171,6 +1422,15 @@ fn text_response(status: StatusCode, body: String) -> Response<ProxyBody> {
         .expect("text response")
 }
 
+fn text_response_close(status: StatusCode, body: String) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(http::header::CONNECTION, "close")
+        .body(full_body(body))
+        .expect("text close response")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,6 +1534,50 @@ mod tests {
             collect_body_bounded(oversized, 5).await,
             Err(BodyCollectError::TooLarge)
         ));
+    }
+
+    #[tokio::test]
+    async fn retry_body_budget_tracks_and_releases_on_drop() {
+        let budget = Arc::new(RetryBodyBudget::new(10));
+        assert_eq!(budget.available(), 10);
+
+        let (b1, guard1) = collect_body_with_budget(
+            Full::new(Bytes::from_static(b"123456")),
+            10,
+            &budget,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("first reservation fits");
+        assert_eq!(b1, Bytes::from_static(b"123456"));
+        assert_eq!(budget.used_bytes(), 6);
+        assert_eq!(budget.available(), 4);
+
+        // Second request exceeding remaining 4 bytes fails with BudgetExceeded and leaks nothing.
+        assert!(matches!(
+            collect_body_with_budget(
+                Full::new(Bytes::from_static(b"12345")),
+                10,
+                &budget,
+                Duration::from_secs(1),
+            )
+            .await,
+            Err(BodyCollectError::BudgetExceeded)
+        ));
+        assert_eq!(budget.used_bytes(), 6);
+
+        // Empty body always succeeds even when budget is partially or fully used.
+        let (b_empty, guard_empty) =
+            collect_body_with_budget(Full::new(Bytes::new()), 10, &budget, Duration::from_secs(1))
+                .await
+                .expect("empty body always fits");
+        assert!(b_empty.is_empty());
+        drop(guard_empty);
+
+        // Dropping guard1 returns the 6 bytes to the global budget.
+        drop(guard1);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.available(), 10);
     }
 
     #[test]
