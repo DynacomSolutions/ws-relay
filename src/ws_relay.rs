@@ -315,6 +315,9 @@ pub async fn handle_websocket_upgrade(
     {
         Ok(pair) => pair,
         Err(err) => {
+            metrics
+                .initial_connect_failures_total
+                .fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, upstream = %spec.redacted_uri(), "initial upstream websocket connect failed");
             return text_response(StatusCode::BAD_GATEWAY, "upstream websocket unavailable\n");
         }
@@ -1099,6 +1102,11 @@ async fn reconnect_upstream(
             )
             .await
             {
+                if !*shutdown.borrow() {
+                    metrics
+                        .handover_client_disconnects_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return ReconnectOutcome::DownstreamClosed;
             }
         }
@@ -1129,6 +1137,9 @@ async fn reconnect_upstream(
                 }
                 down_item = downstream.next() => {
                     if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
+                        metrics
+                            .handover_client_disconnects_total
+                            .fetch_add(1, Ordering::Relaxed);
                         return ReconnectOutcome::DownstreamClosed;
                     }
                 }
@@ -1227,6 +1238,11 @@ async fn reconnect_upstream(
         )
         .await
         {
+            if !*shutdown.borrow() {
+                metrics
+                    .handover_client_disconnects_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return ReconnectOutcome::DownstreamClosed;
         }
     }

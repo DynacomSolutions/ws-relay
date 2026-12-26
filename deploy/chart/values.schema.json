@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "ws-relay Helm chart values",
+  "type": "object",
+  "properties": {
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] },
+        "tag": { "type": "string" }
+      }
+    },
+    "upstream": {
+      "type": "string",
+      "minLength": 1
+    },
+    "recordMatch": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "unrecordMatch": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "recordKeyField": { "type": "string" },
+    "maxRecordedFrames": { "type": "integer", "minimum": 0 },
+    "maxRecordedBytes": { "type": "integer", "minimum": 0 },
+    "maxBufferFrames": { "type": "integer", "minimum": 0 },
+    "maxBufferBytes": { "type": "integer", "minimum": 0 },
+    "maxTotalBufferBytes": { "type": "integer", "minimum": 0 },
+    "maxWsMessageBytes": { "type": "integer", "minimum": 0 },
+    "maxWsFrameBytes": { "type": "integer", "minimum": 0 },
+    "maxInflightRequests": { "type": "integer", "minimum": 0 },
+    "maxInflightRequestBytes": { "type": "integer", "minimum": 0 },
+    "reconnectInitialMs": { "type": "integer", "minimum": 0 },
+    "reconnectMaxMs": { "type": "integer", "minimum": 0 },
+    "reconnectTimeoutMs": { "type": "integer", "minimum": 0 },
+    "wsConnectTimeoutMs": { "type": "integer", "minimum": 0 },
+    "reconnectStableMs": { "type": "integer", "minimum": 0 },
+    "handoverCloseCodes": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 1000, "maximum": 4999 }
+    },
+    "httpRetryAttempts": { "type": "integer", "minimum": 0 },
+    "httpRetryDelayMs": { "type": "integer", "minimum": 0 },
+    "httpRetryMaxBodyBytes": { "type": "integer", "minimum": 0 },
+    "httpRetryTotalBudgetBytes": { "type": "integer", "minimum": 0 },
+    "maxConnections": { "type": "integer", "minimum": 1 },
+    "httpHeaderTimeoutMs": { "type": "integer", "minimum": 0 },
+    "httpMaxHeaderBytes": { "type": "integer", "minimum": 8192 },
+    "httpBodyReadTimeoutMs": { "type": "integer", "minimum": 0 },
+    "shutdownDrainTimeoutMs": { "type": "integer", "minimum": 0 },
+    "healthPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "healthPath": { "type": "string", "minLength": 1 },
+    "readyPath": { "type": "string", "minLength": 1 },
+    "metricsPath": { "type": "string", "minLength": 1 },
+    "upstreamReadyPath": { "type": "string" },
+    "appPingMatch": { "type": "string" },
+    "appPongFrame": { "type": "string" },
+    "wsTicketMintPath": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "wsTicketQueryParam": { "type": "string" },
+    "wsTicketResponseField": { "type": "string" },
+    "wsTicketCacheMaxEntries": { "type": "integer", "minimum": 0 },
+    "wsTicketPendingTtlSecs": { "type": "integer", "minimum": 0 },
+    "wsTicketMaxResponseBytes": { "type": "integer", "minimum": 0 },
+    "holdCachePath": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "holdCacheFallbackMs": { "type": "integer", "minimum": 0 },
+    "holdCacheMaxAgeSecs": { "type": "integer", "minimum": 0 },
+    "holdCacheMaxResponseBytes": { "type": "integer", "minimum": 0 },
+    "holdCacheMaxOptionsEntries": { "type": "integer", "minimum": 0 },
+    "extraEnv": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "logLevel": { "type": "string" },
+    "minReadySeconds": { "type": "integer", "minimum": 0 },
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+    "service": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "sessionAffinity": { "type": "string", "enum": ["None", "ClientIP"] },
+        "sessionAffinityConfig": {
+          "type": "object",
+          "properties": {
+            "clientIP": {
+              "type": "object",
+              "properties": {
+                "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

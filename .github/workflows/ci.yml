@@ -60,7 +60,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              deploy/chart/*|src/config.rs|.github/workflows/ci.yml)
+              deploy/chart/*|src/config.rs|src/main.rs|Cargo.toml|Cargo.lock|.github/workflows/ci.yml)
                 HELM=true
                 ;;
             esac
@@ -204,7 +204,18 @@ jobs:
 
           verify_chart([])
           verify_chart(["--set", "wsTicketMintPath[0]=/api/auth/ws-ticket"])
-          print("Helm rendered env startup verification passed.")
+          verify_chart(["--set", "holdCachePath[0]=/.well-known/t3/environment"])
+          verify_chart(["--set", "service.sessionAffinity=None"])
+
+          # Verify values.schema.json rejects non-numeric integer values.
+          bad = subprocess.run(
+              ["helm", "template", "ws-relay", "deploy/chart", "--set", "maxBufferBytes=abc"],
+              capture_output=True,
+              text=True,
+          )
+          if bad.returncode == 0:
+              raise AssertionError("helm template unexpectedly accepted maxBufferBytes=abc")
+          print("Helm rendered env startup and schema validation passed.")
           PY
 
   gate:

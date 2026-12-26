@@ -41,6 +41,7 @@ Every CLI flag also accepts an environment variable:
 | `--unrecord-match` | `WS_RELAY_UNRECORD_MATCH` | empty | Comma-separated or repeated unsubscribe frame matchers |
 | `--record-key-field` | `WS_RELAY_RECORD_KEY_FIELD` | unset | Optional JSON dot-path key for matching subscribe and unsubscribe frames |
 | `--max-recorded-frames` | `WS_RELAY_MAX_RECORDED_FRAMES` | `256` | Maximum recorded subscribe frames per WebSocket |
+| `--max-recorded-bytes` | `WS_RELAY_MAX_RECORDED_BYTES` | `262144` | Maximum total bytes of recorded subscribe frames per WebSocket (256 KiB) |
 | `--max-buffer-frames` | `WS_RELAY_MAX_BUFFER_FRAMES` | `256` | Maximum client frames buffered during handover |
 | `--max-buffer-bytes` | `WS_RELAY_MAX_BUFFER_BYTES` | `1048576` | Maximum buffered bytes during handover per WebSocket (1 MiB) |
 | `--max-total-buffer-bytes` | `WS_RELAY_MAX_TOTAL_BUFFER_BYTES` | `33554432` | Shared handover pool across all sessions (32 MiB; a burst of sessions can exhaust it during an outage, dropping further frames and incrementing `ws_relay_buffered_drops_total`) |
@@ -98,6 +99,8 @@ When `--record-key-field` is set, an unsubscribe frame clears only recorded fram
 - `ws_relay_upstream_reconnects_total`
 - `ws_relay_seamless_handovers_total`
 - `ws_relay_failed_handovers_total`
+- `ws_relay_initial_connect_failures_total`
+- `ws_relay_handover_client_disconnects_total`
 - `ws_relay_orphaned_requests_total`
 - `ws_relay_buffered_drops_total`
 - `ws_relay_hold_app_pongs_total`
@@ -110,7 +113,7 @@ When `--record-key-field` is set, an unsubscribe frame clears only recorded fram
 
 ## Kubernetes deployment
 
-A reusable Helm chart lives in `deploy/chart/`. Container images publish to `ghcr.io/dynacomsolutions/ws-relay`.
+A reusable Helm chart lives in `deploy/chart/`. Container images publish to `ghcr.io/dynacomsolutions/ws-relay`. The chart defaults to `appVersion: "main"` (matching the published GHCR branch tag) and sets `service.sessionAffinity: ClientIP` because `WsTicketStore` and `HoldCacheStore` are in-process per replica; if you sit behind an external gateway or ingress, configure sticky routing there as well.
 
 ```bash
 helm upgrade --install ws-relay deploy/chart \

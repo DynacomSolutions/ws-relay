@@ -24,15 +24,25 @@ unrecordMatch: []
 recordKeyField: ""
 
 maxRecordedFrames: 256
+maxRecordedBytes: 262144
 maxBufferFrames: 256
 maxBufferBytes: 1048576
 maxTotalBufferBytes: 33554432
 maxWsMessageBytes: 4194304
 maxWsFrameBytes: 4194304
+maxInflightRequests: 1024
+maxInflightRequestBytes: 262144
 
 reconnectInitialMs: 25
 reconnectMaxMs: 500
 reconnectTimeoutMs: 30000
+wsConnectTimeoutMs: 5000
+reconnectStableMs: 5000
+handoverCloseCodes:
+  - 1001
+  - 1006
+  - 1012
+  - 1013
 
 httpRetryAttempts: 3
 httpRetryDelayMs: 50
@@ -61,6 +71,14 @@ wsTicketCacheMaxEntries: 1024
 wsTicketPendingTtlSecs: 300
 wsTicketMaxResponseBytes: 65536
 
+holdCachePath: []
+holdCacheFallbackMs: 400
+holdCacheMaxAgeSecs: 300
+holdCacheMaxResponseBytes: 65536
+holdCacheMaxOptionsEntries: 256
+
+extraEnv: []
+
 logLevel: "info"
 
 strategy:
@@ -79,6 +97,10 @@ podDisruptionBudget:
 service:
   type: ClusterIP
   port: 8080
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 10800
 
 metrics:
   podAnnotations: true
