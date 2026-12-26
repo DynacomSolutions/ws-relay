@@ -33,6 +33,7 @@ use crate::recorder::{
     FrameBuffer, FrameRecorder, GlobalHandoverBufferBudget, InFlightLimitExceeded, ObserveOutcome,
 };
 use crate::ticket_store::{TicketLease, WsTicketStore, extract_query_param, replace_query_param};
+use crate::turn_order::{NormalizerStats, TurnOrderNormalizer};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
@@ -782,10 +783,30 @@ async fn run_relay_session(
     );
     let mut connected_at = Instant::now();
     let mut pending_handover_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut turn_normalizer = config.turn_order.clone().map(TurnOrderNormalizer::new);
 
     loop {
         let needs_reconnect = loop {
+            let turn_order_deadline = turn_normalizer.as_ref().and_then(|n| n.next_deadline());
             tokio::select! {
+                _ = async {
+                    if let Some(deadline) = turn_order_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(norm) = turn_normalizer.as_mut() {
+                        let (flushed, stats) = norm.flush_expired(Instant::now());
+                        record_turn_order_stats(&metrics, stats);
+                        for frame in flushed {
+                            if downstream.send(frame).await.is_err() {
+                                let _ = upstream.close(None).await;
+                                return;
+                            }
+                        }
+                    }
+                }
                 _ = async {
                     if let Some(sleep) = pending_handover_sleep.as_mut() {
                         sleep.await;
@@ -903,7 +924,16 @@ async fn run_relay_session(
                         Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
                             recorder.observe_upstream(&msg);
-                            if downstream.send(msg).await.is_err() {
+                            if let Some(norm) = turn_normalizer.as_mut() {
+                                let (out, stats) = norm.process(msg, Instant::now());
+                                record_turn_order_stats(&metrics, stats);
+                                for frame in out {
+                                    if downstream.send(frame).await.is_err() {
+                                        let _ = upstream.close(None).await;
+                                        return;
+                                    }
+                                }
+                            } else if downstream.send(msg).await.is_err() {
                                 let _ = upstream.close(None).await;
                                 return;
                             }
@@ -953,6 +983,16 @@ async fn run_relay_session(
         // Disconnecting before `reconnect_stable` cancels the pending seamless handover credit.
         let _ = pending_handover_sleep.take();
 
+        if let Some(norm) = turn_normalizer.as_mut() {
+            let (flushed, stats) = norm.flush_all();
+            record_turn_order_stats(&metrics, stats);
+            for frame in flushed {
+                if downstream.send(frame).await.is_err() {
+                    return;
+                }
+            }
+        }
+
         if close_if_orphaned_requests(&mut downstream, &mut recorder, &metrics, &spec).await {
             return;
         }
@@ -989,6 +1029,29 @@ async fn run_relay_session(
                 return;
             }
         }
+    }
+}
+
+fn record_turn_order_stats(metrics: &Metrics, stats: NormalizerStats) {
+    if stats.reordered > 0 {
+        metrics
+            .turn_order_reordered_total
+            .fetch_add(stats.reordered, Ordering::Relaxed);
+    }
+    if stats.timestamps_adjusted > 0 {
+        metrics
+            .turn_order_timestamps_adjusted_total
+            .fetch_add(stats.timestamps_adjusted, Ordering::Relaxed);
+    }
+    if stats.timeout_flushes > 0 {
+        metrics
+            .turn_order_timeout_flushes_total
+            .fetch_add(stats.timeout_flushes, Ordering::Relaxed);
+    }
+    if stats.overflow_flushes > 0 {
+        metrics
+            .turn_order_overflow_flushes_total
+            .fetch_add(stats.overflow_flushes, Ordering::Relaxed);
     }
 }
 

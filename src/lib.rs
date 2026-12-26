@@ -4,6 +4,7 @@ pub mod http_proxy;
 pub mod metrics;
 pub mod recorder;
 pub mod ticket_store;
+pub mod turn_order;
 pub mod ws_relay;
 
 use std::sync::Arc;

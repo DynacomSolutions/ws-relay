@@ -7,6 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::recorder::{AppPingMatcher, AppPingPongConfig, FrameMatcher};
+use crate::turn_order::TurnOrderConfig;
 
 /// Minimum HTTP/1 buffer size accepted by hyper's `http1::Builder::max_buf_size`.
 pub const MIN_HTTP_MAX_BUF_BYTES: usize = 8_192;
@@ -299,6 +300,39 @@ pub struct Config {
         default_value_t = 256
     )]
     pub hold_cache_max_options_entries: usize,
+
+    /// Opt-in: normalize upstream turn message ordering so a turn's user message is flushed
+    /// strictly before any assistant message/delta and assistant `createdAt` timestamps stay
+    /// strictly greater than the user message timestamp.
+    #[arg(long, env = "WS_RELAY_NORMALIZE_TURN_ORDER", default_value_t = false)]
+    pub normalize_turn_order: bool,
+
+    /// Maximum time in milliseconds to hold early assistant frames awaiting their turn's user
+    /// message when `--normalize-turn-order` is enabled.
+    #[arg(long, env = "WS_RELAY_TURN_ORDER_HOLD_MS", default_value_t = 150)]
+    pub turn_order_hold_ms: u64,
+
+    /// Maximum buffered assistant frames per WebSocket session when `--normalize-turn-order` is
+    /// enabled.
+    #[arg(
+        long,
+        env = "WS_RELAY_TURN_ORDER_MAX_BUFFERED_FRAMES",
+        default_value_t = 64
+    )]
+    pub turn_order_max_buffered_frames: usize,
+
+    /// Maximum buffered bytes per WebSocket session when `--normalize-turn-order` is enabled.
+    #[arg(
+        long,
+        env = "WS_RELAY_TURN_ORDER_MAX_BUFFERED_BYTES",
+        default_value_t = 1_048_576
+    )]
+    pub turn_order_max_buffered_bytes: usize,
+
+    /// Maximum distinct turns tracked per WebSocket session when `--normalize-turn-order` is
+    /// enabled.
+    #[arg(long, env = "WS_RELAY_TURN_ORDER_MAX_TURNS", default_value_t = 64)]
+    pub turn_order_max_turns: usize,
 }
 
 /// Parsed upstream connection details.
@@ -426,6 +460,7 @@ pub struct RuntimeConfig {
     pub app_ping_pong: Option<AppPingPongConfig>,
     pub ws_ticket_mint: Option<WsTicketMintConfig>,
     pub hold_cache: Option<HoldCacheConfig>,
+    pub turn_order: Option<TurnOrderConfig>,
 }
 
 impl RuntimeConfig {
@@ -618,6 +653,29 @@ impl RuntimeConfig {
             }
         }
 
+        let turn_order = if cfg.normalize_turn_order {
+            if cfg.turn_order_hold_ms == 0 {
+                return Err("--turn-order-hold-ms must be greater than 0".into());
+            }
+            if cfg.turn_order_max_buffered_frames == 0 {
+                return Err("--turn-order-max-buffered-frames must be greater than 0".into());
+            }
+            if cfg.turn_order_max_buffered_bytes == 0 {
+                return Err("--turn-order-max-buffered-bytes must be greater than 0".into());
+            }
+            if cfg.turn_order_max_turns == 0 {
+                return Err("--turn-order-max-turns must be greater than 0".into());
+            }
+            Some(TurnOrderConfig {
+                hold_timeout: Duration::from_millis(cfg.turn_order_hold_ms),
+                max_buffered_frames: cfg.turn_order_max_buffered_frames,
+                max_buffered_bytes: cfg.turn_order_max_buffered_bytes,
+                max_turns: cfg.turn_order_max_turns,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             upstream,
             record_matchers,
@@ -656,6 +714,7 @@ impl RuntimeConfig {
             app_ping_pong,
             ws_ticket_mint,
             hold_cache,
+            turn_order,
         })
     }
 }
@@ -663,6 +722,39 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_order_config_defaults_off_and_validates_bounds() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
+        assert!(cfg.turn_order.is_none());
+
+        let enabled = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--normalize-turn-order",
+            "--turn-order-hold-ms",
+            "120",
+            "--turn-order-max-buffered-frames",
+            "32",
+            "--turn-order-max-buffered-bytes",
+            "65536",
+            "--turn-order-max-turns",
+            "16",
+        ])))
+        .unwrap();
+        let to = enabled.turn_order.unwrap();
+        assert_eq!(to.hold_timeout, Duration::from_millis(120));
+        assert_eq!(to.max_buffered_frames, 32);
+        assert_eq!(to.max_buffered_bytes, 65_536);
+        assert_eq!(to.max_turns, 16);
+
+        let err = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--normalize-turn-order",
+            "--turn-order-hold-ms",
+            "0",
+        ])))
+        .unwrap_err();
+        assert!(err.contains("--turn-order-hold-ms"));
+    }
 
     #[test]
     fn app_ping_pong_config_requires_pair_and_non_empty_values() {

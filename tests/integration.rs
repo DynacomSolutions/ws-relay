@@ -208,6 +208,11 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -449,6 +454,11 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -626,6 +636,11 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -791,6 +806,11 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -893,6 +913,11 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1110,6 +1135,11 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1196,6 +1226,11 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1311,6 +1346,11 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1435,6 +1475,11 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1599,6 +1644,11 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1891,6 +1941,11 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -2203,6 +2258,11 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -2382,6 +2442,11 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        normalize_turn_order: false,
+        turn_order_hold_ms: 150,
+        turn_order_max_buffered_frames: 64,
+        turn_order_max_buffered_bytes: 1_048_576,
+        turn_order_max_turns: 64,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));

@@ -16,6 +16,10 @@ pub struct Metrics {
     pub hold_cache_options_hits_total: AtomicU64,
     pub ws_ticket_remints_total: AtomicU64,
     pub ws_ticket_remint_failures_total: AtomicU64,
+    pub turn_order_reordered_total: AtomicU64,
+    pub turn_order_timestamps_adjusted_total: AtomicU64,
+    pub turn_order_timeout_flushes_total: AtomicU64,
+    pub turn_order_overflow_flushes_total: AtomicU64,
     pub http_requests_total: AtomicU64,
     pub http_errors_total: AtomicU64,
 }
@@ -156,6 +160,62 @@ impl Metrics {
             out,
             "ws_relay_ws_ticket_remint_failures_total {}",
             self.ws_ticket_remint_failures_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_turn_order_reordered_total Total frames or items reordered so user messages precede assistant output."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_turn_order_reordered_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_turn_order_reordered_total {}",
+            self.turn_order_reordered_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_turn_order_timestamps_adjusted_total Total assistant timestamps adjusted to maintain monotonic turn ordering."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ws_relay_turn_order_timestamps_adjusted_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "ws_relay_turn_order_timestamps_adjusted_total {}",
+            self.turn_order_timestamps_adjusted_total
+                .load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_turn_order_timeout_flushes_total Total turn-order buffer flushes triggered by safety timeout."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ws_relay_turn_order_timeout_flushes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "ws_relay_turn_order_timeout_flushes_total {}",
+            self.turn_order_timeout_flushes_total
+                .load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_turn_order_overflow_flushes_total Total turn-order buffer flushes triggered by bounded memory or frame limits."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ws_relay_turn_order_overflow_flushes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "ws_relay_turn_order_overflow_flushes_total {}",
+            self.turn_order_overflow_flushes_total
+                .load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
