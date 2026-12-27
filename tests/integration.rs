@@ -3333,13 +3333,15 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
         let flushed = Arc::clone(&flushed_count);
         backend_tasks.push(tokio::spawn(async move {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut client_idx: Option<usize> = None;
             while let Ok(Some(Ok(msg))) =
-                tokio::time::timeout(Duration::from_millis(250), ws.next()).await
+                tokio::time::timeout(Duration::from_millis(500), ws.next()).await
             {
                 if let Message::Text(text) = msg {
                     if text.len() == 4096 {
                         flushed.fetch_add(1, Ordering::Relaxed);
-                    } else if text == "ping-after-flush" {
+                    } else if let Some(rest) = text.strip_prefix("ping-after-flush:") {
+                        client_idx = rest.parse::<usize>().ok();
                         ws.send(Message::Text("pong-after-flush".into()))
                             .await
                             .unwrap();
@@ -3347,15 +3349,15 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
                     }
                 }
             }
-            ws
+            (client_idx.expect("expected ping-after-flush:<idx>"), ws)
         }));
     }
 
     // Wait briefly for buffered frames to flush, then send a sentinel on each client.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    for client in &mut clients {
+    for (idx, client) in clients.iter_mut().enumerate() {
         client
-            .send(Message::Text("ping-after-flush".into()))
+            .send(Message::Text(format!("ping-after-flush:{idx}").into()))
             .await
             .unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(3), client.next())
@@ -3381,13 +3383,18 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
     );
 
     // Phase 3: trigger a second handover on session 0 to verify budget was released after flush.
-    let mut b0 = reconnected_backends.remove(0);
+    let b0_pos = reconnected_backends
+        .iter()
+        .position(|(idx, _)| *idx == 0)
+        .expect("backend for client 0 must be present");
+    let (_, mut b0) = reconnected_backends.remove(b0_pos);
     let _ = b0
         .close(Some(CloseFrame {
             code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Restart,
             reason: "second restart".into(),
         }))
         .await;
+    drop(b0);
     drop(rebind_listener);
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -3429,7 +3436,7 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
     for mut client in clients {
         let _ = client.close(None).await;
     }
-    for mut backend in reconnected_backends {
+    for (_, mut backend) in reconnected_backends {
         let _ = backend.close(None).await;
     }
     let _ = b0_round2.close(None).await;
