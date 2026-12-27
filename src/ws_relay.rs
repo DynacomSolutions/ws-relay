@@ -323,7 +323,10 @@ pub async fn handle_websocket_upgrade(
     .await
     {
         Ok(pair) => pair,
-        Err(WsConnectError::HttpRejected(resp)) => {
+        Err(InitialConnectError::HttpRejected(resp)) => {
+            metrics
+                .initial_connect_failures_total
+                .fetch_add(1, Ordering::Relaxed);
             warn!(
                 status = resp.status().as_u16(),
                 upstream = %spec.redacted_uri(),
@@ -331,7 +334,14 @@ pub async fn handle_websocket_upgrade(
             );
             return forward_upstream_ws_rejection(*resp);
         }
-        Err(err) => {
+        Err(InitialConnectError::ShuttingDown) => {
+            debug!(upstream = %spec.redacted_uri(), "initial upstream websocket connect aborted due to shutdown");
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "relay shutting down\n");
+        }
+        Err(InitialConnectError::Failed(err)) => {
+            metrics
+                .initial_connect_failures_total
+                .fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, upstream = %spec.redacted_uri(), "initial upstream websocket connect failed");
             return text_response(StatusCode::BAD_GATEWAY, "upstream websocket unavailable\n");
         }
@@ -610,21 +620,36 @@ impl ReconnectBackoff {
     }
 }
 
+enum InitialConnectError {
+    ShuttingDown,
+    HttpRejected(Box<tungstenite::http::Response<Option<Vec<u8>>>>),
+    Failed(String),
+}
+
+impl From<WsConnectError> for InitialConnectError {
+    fn from(err: WsConnectError) -> Self {
+        match err {
+            WsConnectError::HttpRejected(resp) => Self::HttpRejected(resp),
+            WsConnectError::Other(msg) => Self::Failed(msg),
+        }
+    }
+}
+
 async fn connect_initial_upstream(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), WsConnectError> {
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), InitialConnectError> {
     let deadline = Instant::now() + config.reconnect_timeout;
     let mut delay = config.reconnect_initial;
 
     loop {
         if *shutdown.borrow() {
-            return Err(WsConnectError::Other("relay shutting down".to_string()));
+            return Err(InitialConnectError::ShuttingDown);
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(WsConnectError::Other(
+            return Err(InitialConnectError::Failed(
                 "initial upstream websocket connect timed out".to_string(),
             ));
         }
@@ -642,7 +667,7 @@ async fn connect_initial_upstream(
                         Ok(pair) => return Ok(pair),
                         Err(err) => {
                             if is_non_retryable_ws_connect_error(&err) {
-                                return Err(err);
+                                return Err(err.into());
                             }
                             break err;
                         }
@@ -650,7 +675,7 @@ async fn connect_initial_upstream(
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        return Err(WsConnectError::Other("relay shutting down".to_string()));
+                        return Err(InitialConnectError::ShuttingDown);
                     }
                 }
             }
@@ -658,14 +683,14 @@ async fn connect_initial_upstream(
 
         let now = Instant::now();
         if now >= deadline {
-            return Err(last_err);
+            return Err(last_err.into());
         }
         let sleep_for = delay.min(deadline - now);
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    return Err(WsConnectError::Other("relay shutting down".to_string()));
+                    return Err(InitialConnectError::ShuttingDown);
                 }
             }
         }
@@ -1741,13 +1766,13 @@ async fn sleep_during_handover(
     buffer: &mut FrameBuffer,
     metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
-) -> bool {
+) -> HandoverDownstreamState {
     let sleep_fut = tokio::time::sleep(wait);
     tokio::pin!(sleep_fut);
 
     loop {
         tokio::select! {
-            _ = &mut sleep_fut => return true,
+            _ = &mut sleep_fut => return HandoverDownstreamState::Open,
             _ = keepalive.tick() => {
                 if keepalive.on_timeout() {
                     if down_writer
@@ -1756,7 +1781,7 @@ async fn sleep_during_handover(
                         .is_err()
                         && down_writer.is_closed()
                     {
-                        return false;
+                        return HandoverDownstreamState::ClientDisconnected;
                     }
                 } else {
                     warn!(
@@ -1769,7 +1794,7 @@ async fn sleep_during_handover(
                             reason: "ping timeout".into(),
                         }))
                         .await;
-                    return false;
+                    return HandoverDownstreamState::RelayClosed;
                 }
             }
             _ = shutdown.changed() => {
@@ -1780,12 +1805,12 @@ async fn sleep_during_handover(
                             reason: "relay shutting down".into(),
                         }))
                         .await;
-                    return false;
+                    return HandoverDownstreamState::RelayClosed;
                 }
             }
-            _ = down_writer.tx.closed() => return false,
+            _ = down_writer.tx.closed() => return HandoverDownstreamState::ClientDisconnected,
             down_item = down_read.next() => {
-                if !handle_downstream_during_handover(
+                let state = handle_downstream_during_handover(
                     down_writer,
                     keepalive,
                     down_item,
@@ -1795,9 +1820,9 @@ async fn sleep_during_handover(
                     buffer,
                     metrics,
                 )
-                .await
-                {
-                    return false;
+                .await;
+                if state != HandoverDownstreamState::Open {
+                    return state;
                 }
             }
         }
@@ -1823,7 +1848,7 @@ async fn reconnect_upstream(
         let now = Instant::now();
         if now < deadline {
             let wait = backoff.next_delay().min(deadline - now);
-            if !sleep_during_handover(
+            match sleep_during_handover(
                 wait,
                 down_read,
                 down_writer,
@@ -1837,7 +1862,18 @@ async fn reconnect_upstream(
             )
             .await
             {
-                return ReconnectOutcome::DownstreamClosed;
+                HandoverDownstreamState::Open => {}
+                HandoverDownstreamState::ClientDisconnected => {
+                    if !*shutdown.borrow() {
+                        metrics
+                            .handover_client_disconnects_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return ReconnectOutcome::DownstreamClosed;
+                }
+                HandoverDownstreamState::RelayClosed => {
+                    return ReconnectOutcome::DownstreamClosed;
+                }
             }
         }
     }
@@ -1861,6 +1897,11 @@ async fn reconnect_upstream(
                         if down_writer.tx.try_send(DownstreamOutItem::Msg(Message::Ping(Bytes::new()))).is_err()
                             && down_writer.is_closed()
                         {
+                            if !*shutdown.borrow() {
+                                metrics
+                                    .handover_client_disconnects_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             return ReconnectOutcome::DownstreamClosed;
                         }
                     } else {
@@ -1888,9 +1929,16 @@ async fn reconnect_upstream(
                         return ReconnectOutcome::DownstreamClosed;
                     }
                 }
-                _ = down_writer.tx.closed() => return ReconnectOutcome::DownstreamClosed,
+                _ = down_writer.tx.closed() => {
+                    if !*shutdown.borrow() {
+                        metrics
+                            .handover_client_disconnects_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return ReconnectOutcome::DownstreamClosed;
+                }
                 down_item = down_read.next() => {
-                    if !handle_downstream_during_handover(
+                    match handle_downstream_during_handover(
                         down_writer,
                         keepalive,
                         down_item,
@@ -1902,7 +1950,18 @@ async fn reconnect_upstream(
                     )
                     .await
                     {
-                        return ReconnectOutcome::DownstreamClosed;
+                        HandoverDownstreamState::Open => {}
+                        HandoverDownstreamState::ClientDisconnected => {
+                            if !*shutdown.borrow() {
+                                metrics
+                                    .handover_client_disconnects_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
+                        HandoverDownstreamState::RelayClosed => {
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
                     }
                 }
             }
@@ -1997,7 +2056,7 @@ async fn reconnect_upstream(
             break;
         }
         let wait = backoff.next_delay().min(deadline - now);
-        if !sleep_during_handover(
+        match sleep_during_handover(
             wait,
             down_read,
             down_writer,
@@ -2011,7 +2070,18 @@ async fn reconnect_upstream(
         )
         .await
         {
-            return ReconnectOutcome::DownstreamClosed;
+            HandoverDownstreamState::Open => {}
+            HandoverDownstreamState::ClientDisconnected => {
+                if !*shutdown.borrow() {
+                    metrics
+                        .handover_client_disconnects_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return ReconnectOutcome::DownstreamClosed;
+            }
+            HandoverDownstreamState::RelayClosed => {
+                return ReconnectOutcome::DownstreamClosed;
+            }
         }
     }
 
@@ -2028,6 +2098,13 @@ async fn reconnect_upstream(
     ReconnectOutcome::DownstreamClosed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoverDownstreamState {
+    Open,
+    ClientDisconnected,
+    RelayClosed,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_downstream_during_handover(
     down_writer: &DownstreamWriter,
@@ -2038,35 +2115,48 @@ async fn handle_downstream_during_handover(
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
     metrics: &Metrics,
-) -> bool {
+) -> HandoverDownstreamState {
     match item {
         Some(Ok(Message::Ping(_))) => {
             keepalive.on_activity();
-            down_writer.flush().await
+            if down_writer.flush().await {
+                HandoverDownstreamState::Open
+            } else {
+                HandoverDownstreamState::ClientDisconnected
+            }
         }
         Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
             keepalive.on_activity();
-            true
+            HandoverDownstreamState::Open
         }
         Some(Ok(Message::Close(frame))) => {
             down_writer.send_close(frame).await;
-            false
+            HandoverDownstreamState::ClientDisconnected
         }
         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
             keepalive.on_activity();
             if let Some(pong) = config.match_app_ping(&msg) {
                 metrics.hold_app_pongs_total.fetch_add(1, Ordering::Relaxed);
-                return down_writer.send(pong).await;
+                return if down_writer.send(pong).await {
+                    HandoverDownstreamState::Open
+                } else {
+                    HandoverDownstreamState::ClientDisconnected
+                };
             }
             if recorder.observe_unrecord_only(&msg) {
-                return true;
+                return HandoverDownstreamState::Open;
             }
             // F-13: Keep all remaining gap frames (commands AND new subscriptions) in the
             // ordered handover buffer instead of recording new subscriptions directly into
             // `recorder` during the gap. That guarantees pre-gap subscriptions are replayed
             // first, followed by all gap frames in exact client order, with recorder updated as
             // each gap frame is flushed.
-            push_handover_buffer_checked(down_writer, msg, recorder, buffer, metrics, spec).await
+            if push_handover_buffer_checked(down_writer, msg, recorder, buffer, metrics, spec).await
+            {
+                HandoverDownstreamState::Open
+            } else {
+                HandoverDownstreamState::RelayClosed
+            }
         }
         Some(Err(err)) if is_message_too_long(&err) => {
             warn!(error = %err, "downstream websocket message exceeded size limit during handover; closing with 1009");
@@ -2076,9 +2166,9 @@ async fn handle_downstream_during_handover(
                     reason: "message too big".into(),
                 }))
                 .await;
-            false
+            HandoverDownstreamState::RelayClosed
         }
-        None | Some(Err(_)) => false,
+        None | Some(Err(_)) => HandoverDownstreamState::ClientDisconnected,
     }
 }
 

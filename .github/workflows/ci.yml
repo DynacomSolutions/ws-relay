@@ -30,13 +30,14 @@ jobs:
       - name: Detect changed paths
         id: filter
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
-          else
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "helm=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
 
           for ref in "$BASE" "$HEAD"; do
             if [ -n "$ref" ] && [ "$ref" != "0000000000000000000000000000000000000000" ] && ! git cat-file -e "$ref^{commit}" 2>/dev/null; then
@@ -60,7 +61,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              deploy/chart/*|src/config.rs|.github/workflows/ci.yml)
+              deploy/chart/*|src/config.rs|src/main.rs|Cargo.toml|Cargo.lock|.github/workflows/ci.yml)
                 HELM=true
                 ;;
             esac
@@ -154,10 +155,11 @@ jobs:
               env = {}
               for entry in container["env"]:
                   name = entry["name"]
-                  val = entry["value"]
-                  if not isinstance(val, str):
-                      raise AssertionError(f"{name} rendered as non-string: {val!r}")
-                  env[name] = val
+                  if "value" in entry:
+                      val = entry["value"]
+                      if not isinstance(val, str):
+                          raise AssertionError(f"{name} rendered as non-string: {val!r}")
+                      env[name] = val
 
               health_path = env.get("WS_RELAY_HEALTH_PATH", "/healthz")
               url = f"http://127.0.0.1:8080{health_path}"
@@ -204,7 +206,50 @@ jobs:
 
           verify_chart([])
           verify_chart(["--set", "wsTicketMintPath[0]=/api/auth/ws-ticket"])
-          print("Helm rendered env startup verification passed.")
+          verify_chart(["--set", "holdCachePath[0]=/.well-known/t3/environment"])
+          verify_chart(["--set", "service.sessionAffinity=None"])
+          verify_chart(["--set", "extraEnv[0].name=CUSTOM_FLAG", "--set-string", "extraEnv[0].value=enabled"])
+          subprocess.check_call([
+              "helm", "template", "ws-relay", "deploy/chart",
+              "--set", "extraEnv[0].name=CUSTOM_SECRET",
+              "--set", "extraEnv[0].valueFrom.secretKeyRef.name=my-secret",
+              "--set", "extraEnv[0].valueFrom.secretKeyRef.key=token",
+          ], stdout=subprocess.DEVNULL)
+
+          # Verify values.schema.json and template guards reject invalid values.
+          invalid_cases = [
+              ("maxBufferBytes=abc", ["--set", "maxBufferBytes=abc"]),
+              ("maxTotalBufferBytes=0", ["--set", "maxTotalBufferBytes=0"]),
+              ("maxWsMessageBytes=0", ["--set", "maxWsMessageBytes=0"]),
+              ("maxWsFrameBytes=0", ["--set", "maxWsFrameBytes=0"]),
+              ("maxInflightRequests=0", ["--set", "maxInflightRequests=0"]),
+              ("maxInflightRequestBytes=0", ["--set", "maxInflightRequestBytes=0"]),
+              (
+                  "maxWsFrameBytes>maxWsMessageBytes",
+                  ["--set", "maxWsMessageBytes=1024", "--set", "maxWsFrameBytes=2048"],
+              ),
+              (
+                  "extraEnv missing name",
+                  ["--set", "extraEnv[0].value=foo"],
+              ),
+              (
+                  "extraEnv non-string value",
+                  ["--set", "extraEnv[0].name=FOO", "--set", "extraEnv[0].value=123"],
+              ),
+              (
+                  "extraEnv duplicate WS_RELAY_ env",
+                  ["--set", "extraEnv[0].name=WS_RELAY_UPSTREAM", "--set-string", "extraEnv[0].value=http://other"],
+              ),
+          ]
+          for label, args in invalid_cases:
+              bad = subprocess.run(
+                  ["helm", "template", "ws-relay", "deploy/chart", *args],
+                  capture_output=True,
+                  text=True,
+              )
+              if bad.returncode == 0:
+                  raise AssertionError(f"helm template unexpectedly accepted invalid case: {label}")
+          print("Helm rendered env startup and schema validation passed.")
           PY
 
   gate:
