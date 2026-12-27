@@ -759,6 +759,17 @@ impl FrameRecorder {
                 .any(|entry| entry.key.as_ref().and_then(RecordedKey::as_str_key) == Some(id))
     }
 
+    fn is_effect_stream_tag(&self, tag: Option<&str>) -> bool {
+        let Some(tag) = tag else {
+            return false;
+        };
+        self.effect_streams
+            && self
+                .record_matchers
+                .iter()
+                .any(|m| matches!(m, FrameMatcher::EffectStream(expected) if expected == tag))
+    }
+
     fn insert_in_flight(&mut self, id: String) -> Result<bool, InFlightLimitExceeded> {
         if self.in_flight_requests.contains(&id) {
             return Ok(false);
@@ -1262,6 +1273,13 @@ impl FrameRecorder {
                 };
                 let would_mutate = self.would_observe_with_envelope(msg, envelope.as_ref());
                 if would_mutate {
+                    if let Some(env) = envelope
+                        && env.kind.as_deref() == Some("Interrupt")
+                    {
+                        let mut collector = InFlightEventCollector::new(self);
+                        collector.visit_envelope(env)?;
+                        return Ok((true, collector.pending));
+                    }
                     return Ok((true, PendingRpcEvents::default()));
                 }
                 if let Some(env) = envelope {
@@ -1289,6 +1307,13 @@ impl FrameRecorder {
         let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
         let would_mutate = self.would_observe_with_value(msg, parsed_obj);
         if would_mutate {
+            if let Some(obj) = parsed_obj
+                && obj.get("_tag").and_then(Value::as_str) == Some("Interrupt")
+            {
+                let mut collector = InFlightEventCollector::new(self);
+                collector.collect_value(obj)?;
+                return Ok((true, collector.pending));
+            }
             return Ok((true, PendingRpcEvents::default()));
         }
         if let Some(val) = parsed_value.as_ref() {
@@ -1377,9 +1402,15 @@ impl FrameRecorder {
                     .is_some_and(|p| p.len() == 1 && p[0] == "id"))
     }
 
-    fn record_entry(&mut self, msg: &Message, key: Option<RecordedKey>, size: usize) {
+    fn record_entry(
+        &mut self,
+        msg: &Message,
+        key: Option<RecordedKey>,
+        size: usize,
+        clear_in_flight: bool,
+    ) {
         if let Some(ref k) = key {
-            if let Some(str_key) = k.as_str_key() {
+            if clear_in_flight && let Some(str_key) = k.as_str_key() {
                 self.remove_in_flight(str_key);
             }
             self.retain_entries(|entry| entry.key.as_ref() != Some(k));
@@ -1478,7 +1509,7 @@ impl FrameRecorder {
             if self.key_path.is_some() && key.is_none() {
                 return ObserveOutcome::Ignored;
             }
-            self.record_entry(msg, key, size);
+            self.record_entry(msg, key, size, clear_in_flight);
             return ObserveOutcome::Recorded;
         }
 
@@ -1506,6 +1537,10 @@ impl FrameRecorder {
                 for id in std::mem::take(&mut pending.removed) {
                     self.remove_in_flight(&id);
                 }
+            }
+            let batch_outcome = self.observe_batched_interrupts_in_msg(msg, false);
+            if pending.is_empty() {
+                return Ok((batch_outcome, pending));
             }
             return Ok((ObserveOutcome::Ignored, pending));
         }
@@ -1569,7 +1604,7 @@ impl FrameRecorder {
                 let _ = self.forget_rpc_batch(val);
             }
         }
-        let outcome = self.observe_with_value(msg, size, parsed_obj);
+        let outcome = self.observe_with_value(msg, size, parsed_obj, true);
         if outcome != ObserveOutcome::Ignored {
             return Ok((outcome, PendingRpcEvents::default()));
         }
@@ -1586,6 +1621,7 @@ impl FrameRecorder {
         msg: &Message,
         size: usize,
         parsed_json: Option<&Value>,
+        clear_in_flight: bool,
     ) -> ObserveOutcome {
         if self.effect_streams
             && parsed_json.is_some_and(|frame| self.forget_rpc(frame, "Interrupt"))
@@ -1621,7 +1657,7 @@ impl FrameRecorder {
                 // deduplication is configured.
                 return ObserveOutcome::Ignored;
             }
-            self.record_entry(msg, key, size);
+            self.record_entry(msg, key, size, clear_in_flight);
             return ObserveOutcome::Recorded;
         }
 
@@ -1651,13 +1687,11 @@ impl FrameRecorder {
         }
 
         let size = message_byte_len(msg);
-        // Reject oversized frames before JSON parsing so a huge frame cannot cause
-        // unbounded parser allocations or memory spikes.
+        // Reject oversized frames from subscription recording before building a JSON DOM so a huge
+        // frame cannot cause unbounded parser allocations or memory spikes, while still streaming
+        // Interrupt envelopes in O(1) memory so cancellations in oversized batches are never lost.
         if self.max_recorded_bytes == 0 || size > self.max_recorded_bytes {
-            if clear_in_flight {
-                self.clear_in_flight_interrupts_in_msg(msg);
-            }
-            return ObserveOutcome::Ignored;
+            return self.observe_batched_interrupts_in_msg(msg, clear_in_flight);
         }
 
         if self.uses_only_rpc_envelope() {
@@ -1701,7 +1735,7 @@ impl FrameRecorder {
             }
         }
         let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
-        self.observe_with_value(msg, size, parsed_obj)
+        self.observe_with_value(msg, size, parsed_obj, clear_in_flight)
     }
 
     pub fn replay_frames(&mut self) -> Vec<Message> {
@@ -2598,6 +2632,9 @@ impl<'a> InFlightEventCollector<'a> {
                 }) else {
                     return Ok(());
                 };
+                if self.recorder.is_effect_stream_tag(env.tag.as_deref()) {
+                    return Ok(());
+                }
                 if !self.recorder.effect_streams && env.tag.as_deref().is_none_or(str::is_empty) {
                     return Ok(());
                 }
@@ -2630,12 +2667,11 @@ impl<'a> InFlightEventCollector<'a> {
                     else {
                         return Ok(());
                     };
-                    if !self.recorder.effect_streams
-                        && value
-                            .get("tag")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                    {
+                    let tag = value.get("tag").and_then(Value::as_str);
+                    if self.recorder.is_effect_stream_tag(tag) {
+                        return Ok(());
+                    }
+                    if !self.recorder.effect_streams && tag.is_none_or(str::is_empty) {
                         return Ok(());
                     }
                     self.record_request(id.to_owned())
@@ -2657,9 +2693,6 @@ impl<'a> InFlightEventCollector<'a> {
     }
 
     fn record_request(&mut self, id: String) -> Result<(), InFlightLimitExceeded> {
-        if self.recorder.is_recorded_effect_stream_id(&id) {
-            return Ok(());
-        }
         self.pending.had_request = true;
         let already_present = self.pending.added.contains(&id)
             || (self.recorder.in_flight_requests.contains(&id)

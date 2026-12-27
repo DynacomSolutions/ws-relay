@@ -1204,9 +1204,6 @@ enum UpstreamOutItem {
     Control(Message),
     /// Flush any protocol control frames auto-queued by tungstenite (e.g. auto-Pong).
     Flush,
-    /// Flush the automatic Close reply frame already queued by tungstenite when `up_read`
-    /// received `Message::Close`, then exit the writer task.
-    CloseAck,
 }
 
 struct PendingUpstreamFrame {
@@ -1214,11 +1211,11 @@ struct PendingUpstreamFrame {
     msg: Message,
     pending_rpc: crate::recorder::PendingRpcEvents,
     is_rpc_committed: bool,
-    rpc_handled_at_enqueue: bool,
 }
 
 struct UpstreamWriter {
     tx: mpsc::Sender<UpstreamOutItem>,
+    close_ack_tx: Option<tokio::sync::oneshot::Sender<()>>,
     confirmed_seq: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -1230,12 +1227,22 @@ impl UpstreamWriter {
         mut shutdown: watch::Receiver<bool>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<UpstreamOutItem>(WS_WRITER_QUEUE_CAPACITY);
+        let (close_ack_tx, mut close_ack_rx) = tokio::sync::oneshot::channel::<()>();
         let confirmed_seq = Arc::new(AtomicU64::new(0));
         let confirmed_seq_task = Arc::clone(&confirmed_seq);
         let handle = tokio::spawn(async move {
+            let mut close_ack_closed = false;
             loop {
                 let next_item = tokio::select! {
                     biased;
+                    res = &mut close_ack_rx, if !close_ack_closed => {
+                        if res.is_ok() {
+                            flush_upstream_close_ack(&mut sink, write_timeout).await;
+                            return;
+                        }
+                        close_ack_closed = true;
+                        continue;
+                    }
                     item = rx.recv() => item,
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
@@ -1250,6 +1257,9 @@ impl UpstreamWriter {
                     }
                 };
                 let Some(item) = next_item else {
+                    if !close_ack_closed && close_ack_rx.try_recv().is_ok() {
+                        flush_upstream_close_ack(&mut sink, write_timeout).await;
+                    }
                     return;
                 };
                 match item {
@@ -1267,14 +1277,6 @@ impl UpstreamWriter {
                             return;
                         }
                     }
-                    UpstreamOutItem::CloseAck => {
-                        let _ = tokio::time::timeout(
-                            write_timeout.min(Duration::from_millis(500)),
-                            sink.flush(),
-                        )
-                        .await;
-                        return;
-                    }
                     UpstreamOutItem::Control(msg) => {
                         let is_close = matches!(msg, Message::Close(_));
                         let res = tokio::select! {
@@ -1288,7 +1290,16 @@ impl UpstreamWriter {
                         };
                         match res {
                             Ok(Ok(())) if !is_close => {}
-                            Ok(Ok(())) | Ok(Err(_)) | Err(_) => return,
+                            Ok(Ok(())) => return,
+                            Ok(Err(err)) => {
+                                if is_send_after_closing(&err)
+                                    || (!close_ack_closed && close_ack_rx.try_recv().is_ok())
+                                {
+                                    flush_upstream_close_ack(&mut sink, write_timeout).await;
+                                }
+                                return;
+                            }
+                            Err(_) => return,
                         }
                     }
                     UpstreamOutItem::Data { seq, msg } => {
@@ -1305,7 +1316,15 @@ impl UpstreamWriter {
                             Ok(Ok(())) => {
                                 confirmed_seq_task.store(seq, Ordering::Release);
                             }
-                            Ok(Err(_)) | Err(_) => return,
+                            Ok(Err(err)) => {
+                                if is_send_after_closing(&err)
+                                    || (!close_ack_closed && close_ack_rx.try_recv().is_ok())
+                                {
+                                    flush_upstream_close_ack(&mut sink, write_timeout).await;
+                                }
+                                return;
+                            }
+                            Err(_) => return,
                         }
                     }
                 }
@@ -1313,12 +1332,14 @@ impl UpstreamWriter {
         });
         Self {
             tx,
+            close_ack_tx: Some(close_ack_tx),
             confirmed_seq,
             handle,
         }
     }
 
     async fn close_and_drop(mut self, frame: Option<CloseFrame>) {
+        drop(self.close_ack_tx.take());
         let _ = tokio::time::timeout(
             Duration::from_millis(200),
             self.tx
@@ -1336,13 +1357,11 @@ impl UpstreamWriter {
     }
 
     async fn close_ack_and_drop(mut self) {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            self.tx.send(UpstreamOutItem::CloseAck),
-        )
-        .await;
+        if let Some(tx) = self.close_ack_tx.take() {
+            let _ = tx.send(());
+        }
         drop(self.tx);
-        if tokio::time::timeout(Duration::from_millis(250), &mut self.handle)
+        if tokio::time::timeout(Duration::from_millis(500), &mut self.handle)
             .await
             .is_err()
         {
@@ -1350,6 +1369,18 @@ impl UpstreamWriter {
             let _ = self.handle.await;
         }
     }
+}
+
+async fn flush_upstream_close_ack(sink: &mut UpstreamWriteHalf, write_timeout: Duration) {
+    let _ = tokio::time::timeout(write_timeout.min(Duration::from_millis(500)), sink.flush()).await;
+}
+
+fn is_send_after_closing(err: &tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(tungstenite::error::ProtocolError::SendAfterClosing)
+    )
 }
 
 enum RelayLoopExit {
@@ -1556,19 +1587,8 @@ fn commit_confirmed_upstream(
     let done = confirmed_seq.load(Ordering::Acquire);
     while pending_upstream.front().is_some_and(|f| f.seq <= done) {
         let frame = pending_upstream.pop_front().expect("front just checked");
-        let outcome = if frame.rpc_handled_at_enqueue {
-            recorder.observe_subscriptions_only(&frame.msg)
-        } else {
-            recorder.observe(&frame.msg)
-        };
+        let _ = recorder.observe_subscriptions_only(&frame.msg);
         flush_eviction_metrics(recorder, metrics);
-        if outcome == ObserveOutcome::Ignored
-            && !frame.is_rpc_committed
-            && !frame.rpc_handled_at_enqueue
-            && !frame.pending_rpc.is_empty()
-        {
-            let _ = recorder.commit_sent_request(&frame.pending_rpc);
-        }
     }
 }
 
@@ -1616,6 +1636,7 @@ async fn run_relay_session(
         let (up_sink, mut up_read): (UpstreamWriteHalf, UpstreamReadHalf) = upstream.split();
         let up_writer = UpstreamWriter::spawn(up_sink, config.ws_write_timeout, shutdown.clone());
         let up_tx = up_writer.tx;
+        let up_close_ack_tx = up_writer.close_ack_tx;
         let up_confirmed_seq = up_writer.confirmed_seq;
         let mut up_handle = up_writer.handle;
         let down_tx = down_writer.tx.clone();
@@ -1706,7 +1727,7 @@ async fn run_relay_session(
                         }
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
                             keepalive.on_activity();
-                            let (would_mutate_recorder, pending_rpc) = match recorder.prepare_send(&msg) {
+                            let (_would_mutate_recorder, pending_rpc) = match recorder.prepare_send(&msg) {
                                 Ok(res) => res,
                                 Err(err) => {
                                     warn!(
@@ -1723,10 +1744,7 @@ async fn run_relay_session(
                                     break RelayLoopExit::CloseSession(None);
                                 }
                             };
-                            let rpc_handled_at_enqueue = !would_mutate_recorder;
-                            let is_rpc_committed = if rpc_handled_at_enqueue
-                                && !pending_rpc.is_empty()
-                            {
+                            let is_rpc_committed = if !pending_rpc.is_empty() {
                                 if let Err(err) = recorder.commit_sent_request(&pending_rpc) {
                                     warn!(
                                         error = %err,
@@ -1752,7 +1770,6 @@ async fn run_relay_session(
                                 msg: msg.clone(),
                                 pending_rpc,
                                 is_rpc_committed,
-                                rpc_handled_at_enqueue,
                             });
                             if let Err(mpsc::error::TrySendError::Closed(_)) =
                                 up_tx.try_send(UpstreamOutItem::Data { seq, msg })
@@ -1858,6 +1875,7 @@ async fn run_relay_session(
         drop(down_tx);
         match exit {
             RelayLoopExit::Reconnect => {
+                drop(up_close_ack_tx);
                 drop(up_tx);
                 if !up_handle_finished
                     && tokio::time::timeout(Duration::from_millis(200), &mut up_handle)
@@ -1873,11 +1891,13 @@ async fn run_relay_session(
                 if !up_handle_finished {
                     let writer = UpstreamWriter {
                         tx: up_tx,
+                        close_ack_tx: up_close_ack_tx,
                         confirmed_seq: Arc::clone(&up_confirmed_seq),
                         handle: up_handle,
                     };
                     writer.close_ack_and_drop().await;
                 } else {
+                    drop(up_close_ack_tx);
                     drop(up_tx);
                 }
                 drop(up_read);
@@ -1885,6 +1905,7 @@ async fn run_relay_session(
             RelayLoopExit::CloseSession(frame) => {
                 let writer = UpstreamWriter {
                     tx: up_tx,
+                    close_ack_tx: up_close_ack_tx,
                     confirmed_seq: up_confirmed_seq,
                     handle: up_handle,
                 };
@@ -1895,6 +1916,7 @@ async fn run_relay_session(
             RelayLoopExit::CloseAckUpstream => {
                 let writer = UpstreamWriter {
                     tx: up_tx,
+                    close_ack_tx: up_close_ack_tx,
                     confirmed_seq: up_confirmed_seq,
                     handle: up_handle,
                 };
@@ -1903,6 +1925,7 @@ async fn run_relay_session(
                 return;
             }
             RelayLoopExit::DropSession => {
+                drop(up_close_ack_tx);
                 drop(up_tx);
                 if !up_handle_finished
                     && tokio::time::timeout(Duration::from_millis(250), &mut up_handle)
@@ -3203,14 +3226,12 @@ mod tests {
                 msg: cmd1.clone(),
                 pending_rpc: Default::default(),
                 is_rpc_committed: false,
-                rpc_handled_at_enqueue: false,
             },
             PendingUpstreamFrame {
                 seq: 2,
                 msg: sub1.clone(),
                 pending_rpc: Default::default(),
                 is_rpc_committed: false,
-                rpc_handled_at_enqueue: false,
             },
         ]);
 
