@@ -13,6 +13,7 @@ pub struct Metrics {
     pub handover_client_disconnects_total: AtomicU64,
     pub orphaned_requests_total: AtomicU64,
     pub buffered_drops_total: AtomicU64,
+    pub recorded_evictions_total: AtomicU64,
     pub hold_app_pongs_total: AtomicU64,
     pub hold_cache_hits_total: AtomicU64,
     pub hold_cache_slow_hits_total: AtomicU64,
@@ -130,6 +131,17 @@ impl Metrics {
             out,
             "ws_relay_buffered_drops_total {}",
             self.buffered_drops_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_recorded_evictions_total Total recorded subscriptions evicted due to recorder count or byte caps."
+        );
+        let _ = writeln!(out, "# TYPE ws_relay_recorded_evictions_total counter");
+        let _ = writeln!(
+            out,
+            "ws_relay_recorded_evictions_total {}",
+            self.recorded_evictions_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

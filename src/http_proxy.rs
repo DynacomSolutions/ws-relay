@@ -662,6 +662,15 @@ pub async fn remint_ws_ticket_once(
         .map_err(|err| RemintError::Retryable(format!("upstream ticket mint failed: {err}")))?;
 
     let status = resp.status();
+    if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        return Err(RemintError::Retryable(format!(
+            "upstream ticket mint returned transient HTTP {}",
+            status.as_u16()
+        )));
+    }
     if status.is_client_error() {
         return Err(RemintError::NonRetryable(format!(
             "upstream ticket mint rejected with HTTP {}",

@@ -208,6 +208,11 @@ async fn zero_drop_websocket_handover_replays_subscribe_and_flushes_buffer() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -449,6 +454,11 @@ async fn http_sse_streaming_and_health_endpoints_work() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -626,6 +636,11 @@ async fn http_proxy_preserves_host_dpop_and_auth_headers_and_falls_back_when_abs
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -791,6 +806,11 @@ async fn websocket_upgrade_preserves_host_cookie_and_authorization() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -893,6 +913,11 @@ async fn readyz_stays_ready_and_http_and_new_ws_survive_upstream_handover_gap() 
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1110,6 +1135,11 @@ async fn idempotent_http_get_retries_after_mid_request_upstream_disconnect() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1196,6 +1226,11 @@ async fn ws_reconnect_fails_fast_on_upstream_401_instead_of_hanging_until_timeou
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1311,6 +1346,11 @@ async fn idempotent_http_oversized_body_streams_directly_or_rejects_chunked_over
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1435,6 +1475,11 @@ async fn hold_window_app_ping_pong_answers_client_without_buffering_or_replaying
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1599,6 +1644,11 @@ async fn hold_window_buffers_app_ping_unchanged_when_responder_disabled() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1900,6 +1950,11 @@ async fn ws_ticket_remints_fresh_ticket_on_handover_and_cleans_up_on_disconnect(
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -2212,6 +2267,11 @@ async fn ws_ticket_remint_401_fails_closed_promptly_and_evicts_credential() {
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -2391,6 +2451,11 @@ async fn ws_ticket_with_dpop_query_param_remints_and_strips_stale_dpop_on_handov
         hold_cache_max_age_secs: 300,
         hold_cache_max_response_bytes: 65_536,
         hold_cache_max_options_entries: 256,
+        ws_ping_interval_ms: 30_000,
+        ws_pong_timeout_ms: 10_000,
+        ws_write_timeout_ms: 30_000,
+        tcp_keepalive_secs: 30,
+        tcp_keepalive_interval_secs: 10,
     };
     let runtime_cfg = RuntimeConfig::from_config(&cli).unwrap();
     let ticket_store = Arc::new(WsTicketStore::new(64, Duration::from_secs(60)));
@@ -3277,13 +3342,15 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
         let flushed = Arc::clone(&flushed_count);
         backend_tasks.push(tokio::spawn(async move {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut client_idx: Option<usize> = None;
             while let Ok(Some(Ok(msg))) =
-                tokio::time::timeout(Duration::from_millis(250), ws.next()).await
+                tokio::time::timeout(Duration::from_millis(500), ws.next()).await
             {
                 if let Message::Text(text) = msg {
                     if text.len() == 4096 {
                         flushed.fetch_add(1, Ordering::Relaxed);
-                    } else if text == "ping-after-flush" {
+                    } else if let Some(rest) = text.strip_prefix("ping-after-flush:") {
+                        client_idx = rest.parse::<usize>().ok();
                         ws.send(Message::Text("pong-after-flush".into()))
                             .await
                             .unwrap();
@@ -3291,15 +3358,15 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
                     }
                 }
             }
-            ws
+            (client_idx.expect("expected ping-after-flush:<idx>"), ws)
         }));
     }
 
     // Wait briefly for buffered frames to flush, then send a sentinel on each client.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    for client in &mut clients {
+    for (idx, client) in clients.iter_mut().enumerate() {
         client
-            .send(Message::Text("ping-after-flush".into()))
+            .send(Message::Text(format!("ping-after-flush:{idx}").into()))
             .await
             .unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(3), client.next())
@@ -3325,13 +3392,18 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
     );
 
     // Phase 3: trigger a second handover on session 0 to verify budget was released after flush.
-    let mut b0 = reconnected_backends.remove(0);
+    let b0_pos = reconnected_backends
+        .iter()
+        .position(|(idx, _)| *idx == 0)
+        .expect("backend for client 0 must be present");
+    let (_, mut b0) = reconnected_backends.remove(b0_pos);
     let _ = b0
         .close(Some(CloseFrame {
             code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Restart,
             reason: "second restart".into(),
         }))
         .await;
+    drop(b0);
     drop(rebind_listener);
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -3373,7 +3445,7 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
     for mut client in clients {
         let _ = client.close(None).await;
     }
-    for mut backend in reconnected_backends {
+    for (_, mut backend) in reconnected_backends {
         let _ = backend.close(None).await;
     }
     let _ = b0_round2.close(None).await;
