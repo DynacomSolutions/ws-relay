@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use http::header::{CONNECTION, HOST};
+use http::header::{CONNECTION, CONTENT_LENGTH, HOST};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::http1 as client_http1;
@@ -35,23 +35,27 @@ struct RawHandoverRoutes {
 }
 
 impl HandoverRoutesSnapshot {
-    /// Parse a `/handover-routes` JSON body. Invalid target URLs are ignored rather than
-    /// rejecting the entire snapshot.
+    /// Parse a `/handover-routes` JSON body. Rejects the snapshot if `activeTarget` or any
+    /// `pinnedThreads` target URL is invalid so malformed payloads count as failed polls rather
+    /// than silently clearing known-good routes.
     pub fn parse_json(raw: &str) -> Result<Self, String> {
         let parsed: RawHandoverRoutes =
             serde_json::from_str(raw).map_err(|e| format!("invalid handover routes JSON: {e}"))?;
-        let active_target = parsed
-            .active_target
-            .as_deref()
-            .and_then(|u| UpstreamTarget::parse(u).ok());
+        let active_target = match parsed.active_target.as_deref() {
+            Some(u) => Some(
+                UpstreamTarget::parse_http(u)
+                    .map_err(|err| format!("invalid activeTarget in handover routes: {err}"))?,
+            ),
+            None => None,
+        };
         let mut pinned_threads = HashMap::new();
         for (tid, url) in parsed.pinned_threads {
             if tid.is_empty() {
                 continue;
             }
-            if let Ok(target) = UpstreamTarget::parse(&url) {
-                pinned_threads.insert(tid, target);
-            }
+            let target = UpstreamTarget::parse_http(&url)
+                .map_err(|err| format!("invalid pinnedThreads target for '{tid}': {err}"))?;
+            pinned_threads.insert(tid, target);
         }
         Ok(Self {
             active_target,
@@ -208,12 +212,43 @@ impl HandoverRouter {
     }
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Panic-free percent-decoder for URI query parameter values and path segments.
+/// Valid `%XX` hex escapes are decoded; malformed escapes are preserved literally and invalid
+/// UTF-8 sequences are replaced lossily.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Extract a T3 `threadId` from an HTTP request's headers, query string, or path.
 ///
 /// Checks (in priority order):
 /// 1. `x-t3-thread-id` header
-/// 2. `threadId` or `thread_id` query parameter
-/// 3. `/threads/<id>` or `/api/threads/<id>` path segment
+/// 2. `threadId` or `thread_id` query parameter (percent-decoded)
+/// 3. `/threads/<id>` or `/api/threads/<id>` path segment (percent-decoded)
 pub fn extract_thread_id_from_http(headers: &http::HeaderMap, uri: &Uri) -> Option<String> {
     if let Some(val) = headers.get("x-t3-thread-id")
         && let Ok(s) = val.to_str()
@@ -229,21 +264,27 @@ pub fn extract_thread_id_from_http(headers: &http::HeaderMap, uri: &Uri) -> Opti
                 && (k == "threadId" || k == "thread_id")
                 && !v.is_empty()
             {
-                return Some(v.to_string());
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
             }
         }
     }
     let segments: Vec<&str> = uri.path().split('/').filter(|s| !s.is_empty()).collect();
     for pair in segments.windows(2) {
         if pair[0] == "threads" && !pair[1].is_empty() {
-            return Some(pair[1].to_string());
+            let decoded = percent_decode(pair[1]);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
         }
     }
     None
 }
 
 async fn fetch_handover_routes(raw_url: &str) -> Result<HandoverRoutesSnapshot, String> {
-    let target = UpstreamTarget::parse(raw_url)?;
+    let target = UpstreamTarget::parse_http(raw_url)?;
     let uri: Uri = raw_url
         .parse()
         .map_err(|e| format!("invalid routes URL '{raw_url}': {e}"))?;
@@ -283,17 +324,37 @@ async fn fetch_handover_routes(raw_url: &str) -> Result<HandoverRoutesSnapshot, 
         return Err(format!("non-2xx status {} from {raw_url}", resp.status()));
     }
 
-    let body = tokio::time::timeout(ROUTES_POLL_TIMEOUT, resp.into_body().collect())
-        .await
-        .map_err(|_| format!("body read timeout from {addr}"))?
-        .map_err(|e| format!("body read error from {addr}: {e}"))?
-        .to_bytes();
-    if body.len() > MAX_ROUTES_BODY_BYTES {
+    if let Some(cl) = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > MAX_ROUTES_BODY_BYTES as u64
+    {
         return Err(format!(
-            "handover routes body too large ({} bytes)",
-            body.len()
+            "handover routes body too large (Content-Length {cl} exceeds {MAX_ROUTES_BODY_BYTES} bytes)"
         ));
     }
+
+    let mut body_stream = resp.into_body();
+    let body = tokio::time::timeout(ROUTES_POLL_TIMEOUT, async {
+        let mut buf = Vec::new();
+        while let Some(frame_res) = body_stream.frame().await {
+            let frame = frame_res.map_err(|e| format!("body read error from {addr}: {e}"))?;
+            if let Some(data) = frame.data_ref() {
+                if buf.len().saturating_add(data.len()) > MAX_ROUTES_BODY_BYTES {
+                    return Err(format!(
+                        "handover routes body too large (exceeds {MAX_ROUTES_BODY_BYTES} bytes)"
+                    ));
+                }
+                buf.extend_from_slice(data);
+            }
+        }
+        Ok::<_, String>(buf)
+    })
+    .await
+    .map_err(|_| format!("body read timeout from {addr}"))??;
+
     let text =
         std::str::from_utf8(&body).map_err(|e| format!("handover routes body not UTF-8: {e}"))?;
     HandoverRoutesSnapshot::parse_json(text)
@@ -409,5 +470,203 @@ mod tests {
 
         let no_thread: Uri = "/mcp".parse().unwrap();
         assert_eq!(extract_thread_id_from_http(&empty, &no_thread), None);
+    }
+
+    #[test]
+    fn m2_extracts_percent_encoded_thread_ids_without_panicking() {
+        let empty = HeaderMap::new();
+
+        // Query param percent-encoded thread ID (e.g. mcp%3Aabc-123 -> mcp:abc-123).
+        let q_uri: Uri = "/ws?threadId=mcp%3Aabc-123&other=1".parse().unwrap();
+        assert_eq!(
+            extract_thread_id_from_http(&empty, &q_uri).as_deref(),
+            Some("mcp:abc-123")
+        );
+
+        // Path segment percent-encoded thread ID.
+        let p_uri: Uri = "/api/threads/mcp%3Aabc-123/messages".parse().unwrap();
+        assert_eq!(
+            extract_thread_id_from_http(&empty, &p_uri).as_deref(),
+            Some("mcp:abc-123")
+        );
+
+        // Lowercase hex and malformed escapes do not panic and decode valid sequences cleanly.
+        assert_eq!(percent_decode("mcp%3aabc%2F123"), "mcp:abc/123");
+        assert_eq!(percent_decode("bad%ZZ%2%"), "bad%ZZ%2%");
+    }
+
+    #[test]
+    fn m5_parse_json_rejects_invalid_active_target_and_pinned_target() {
+        for bad_json in [
+            r#"{"activeTarget": "https://10.42.0.11:3773", "pinnedThreads": {}}"#,
+            r#"{"activeTarget": "not a url", "pinnedThreads": {}}"#,
+            r#"{"activeTarget": "", "pinnedThreads": {}}"#,
+            r#"{"activeTarget": "http://", "pinnedThreads": {}}"#,
+            r#"{"activeTarget": "http://10.42.0.11:3773", "pinnedThreads": {"t-1": "https://10.42.0.10:3773"}}"#,
+        ] {
+            assert!(
+                HandoverRoutesSnapshot::parse_json(bad_json).is_err(),
+                "expected invalid snapshot {bad_json} to fail parsing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m3_fetch_handover_routes_aborts_oversized_streaming_body() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let written_clone = Arc::clone(&bytes_written);
+
+        // Serve a chunked HTTP/1.1 response that streams far more than MAX_ROUTES_BODY_BYTES
+        // without setting Content-Length, verifying the client aborts mid-stream.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut req_buf).await;
+            let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(header).await.is_err() {
+                return;
+            }
+            let chunk_data = vec![b'a'; 16 * 1024];
+            let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+            // Attempt to send 8 MiB (32x the 256 KiB cap).
+            for _ in 0..512 {
+                if socket.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk_data).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                written_clone.fetch_add(chunk_data.len(), Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+
+        let err = fetch_handover_routes(&format!("http://{addr}/handover-routes"))
+            .await
+            .expect_err("oversized chunked /handover-routes response must be rejected");
+        assert!(
+            err.contains("too large"),
+            "expected 'too large' error, got: {err}"
+        );
+        let _ = server.await;
+        assert!(
+            bytes_written.load(Ordering::Relaxed) < 4 * 1024 * 1024,
+            "client should abort reading well before full 8 MiB stream (wrote {} bytes)",
+            bytes_written.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn m5_poller_preserves_good_routes_for_four_invalid_active_targets_then_falls_back() {
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as server_http1;
+        use hyper::service::service_fn;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_count_srv = Arc::clone(&poll_count);
+        let payload = Arc::new(RwLock::new(
+            r#"{"activeTarget":"http://10.42.0.11:3773","pinnedThreads":{"t-1":"http://10.42.0.10:3773"}}"#.to_string(),
+        ));
+        let payload_srv = Arc::clone(&payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let payload = Arc::clone(&payload_srv);
+                let polls = Arc::clone(&poll_count_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        let body = payload.read().unwrap().clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let fallback = UpstreamTarget::parse("http://127.0.0.1:3773").unwrap();
+        let router = Arc::new(HandoverRouter::new(
+            fallback,
+            Some(format!("http://{addr}/handover-routes")),
+            Duration::from_millis(100),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = router.spawn_poller(shutdown_rx).unwrap();
+
+        // Wait for the initial valid poll to populate routes.
+        for _ in 0..30 {
+            if router.active_target().authority == "10.42.0.11:3773" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(router.active_target().authority, "10.42.0.11:3773");
+        assert_eq!(
+            router.resolve_for_thread(Some("t-1")).authority,
+            "10.42.0.10:3773"
+        );
+
+        // Switch server to return invalid activeTarget (non-http scheme).
+        *payload.write().unwrap() =
+            r#"{"activeTarget":"https://bad-target:3773","pinnedThreads":{}}"#.to_string();
+        let base_polls = poll_count.load(Ordering::SeqCst);
+
+        // Wait until 2..=3 failed polls have occurred: good routes must STILL be preserved.
+        for _ in 0..40 {
+            let failed = poll_count.load(Ordering::SeqCst).saturating_sub(base_polls);
+            if failed >= 2 {
+                assert!(
+                    failed <= 4,
+                    "test observed {failed} failures before checking preservation"
+                );
+                assert_eq!(
+                    router.active_target().authority,
+                    "10.42.0.11:3773",
+                    "good activeTarget must be preserved before 5 consecutive failures"
+                );
+                assert_eq!(
+                    router.resolve_for_thread(Some("t-1")).authority,
+                    "10.42.0.10:3773",
+                    "good pinnedThreads must be preserved before 5 consecutive failures"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // After >= 5 consecutive invalid polls, router must fall back to static `--upstream`.
+        for _ in 0..50 {
+            if router.active_target().authority == "127.0.0.1:3773" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(router.active_target().authority, "127.0.0.1:3773");
+        assert_eq!(router.pinned_count(), 0);
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
     }
 }

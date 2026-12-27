@@ -322,7 +322,9 @@ pub async fn handle_websocket_upgrade(
     };
 
     let (upstream_ws, upstream_resp) = match connect_initial_upstream(
-        &spec,
+        &mut spec,
+        thread_id.as_deref(),
+        path_and_query,
         &config,
         shutdown.clone(),
     )
@@ -666,7 +668,9 @@ impl From<WsConnectError> for InitialConnectError {
 }
 
 async fn connect_initial_upstream(
-    spec: &UpstreamConnectSpec,
+    spec: &mut UpstreamConnectSpec,
+    thread_id: Option<&str>,
+    path_and_query: &str,
     config: &RuntimeConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(UpstreamWs, http::Response<()>), InitialConnectError> {
@@ -690,6 +694,14 @@ async fn connect_initial_upstream(
         let attempt_timeout = deadline
             .saturating_duration_since(now)
             .min(config.ws_connect_timeout);
+
+        // Re-resolve the upstream target on every retry attempt so a WebSocket upgrade caught
+        // mid-cutover immediately fails over from draining/dead Pod A to healthy Pod B.
+        let target = config.handover_router.resolve_for_thread(thread_id);
+        let attempt_addr = target.socket_addr_string();
+        let attempt_ws_uri = target.ws_uri(path_and_query);
+        spec.socket_addr = attempt_addr;
+        spec.ws_uri = attempt_ws_uri;
 
         let connect_fut = connect_upstream_once(spec, config, attempt_timeout);
         tokio::pin!(connect_fut);
@@ -992,7 +1004,7 @@ async fn connect_for_reconnect(
 
         let mint_result = tokio::time::timeout(
             mint_timeout,
-            remint_ws_ticket_once(config, mint_cfg, lease.credential()),
+            remint_ws_ticket_once(config, &target, mint_cfg, lease.credential()),
         )
         .await;
 
