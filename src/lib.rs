@@ -1,4 +1,5 @@
 pub mod config;
+pub mod handover_routes;
 pub mod hold_cache;
 pub mod http_proxy;
 pub mod metrics;
@@ -252,6 +253,8 @@ pub async fn serve_with_ticket_store_and_health_listener(
         } else {
             None
         };
+
+    let routes_poll_task = config.handover_router.spawn_poller(shutdown_rx.clone());
 
     if let Some(ref hl) = health_listener {
         info!(
@@ -579,6 +582,17 @@ pub async fn serve_with_ticket_store_and_health_listener(
                 while connections.join_next().await.is_some() {}
                 break;
             }
+        }
+    }
+
+    if let Some(mut task) = routes_poll_task {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(remaining.max(Duration::from_millis(50)), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
         }
     }
 

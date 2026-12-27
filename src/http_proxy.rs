@@ -466,7 +466,11 @@ async fn proxy_http_streaming(
     metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
 
     let (mut parts, body) = req.into_parts();
-    sanitize_request_headers(&mut parts.headers, &config.upstream.authority, peer_addr);
+    let thread_id = crate::handover_routes::extract_thread_id_from_http(&parts.headers, &parts.uri);
+    let target = config
+        .handover_router
+        .resolve_for_thread(thread_id.as_deref());
+    sanitize_request_headers(&mut parts.headers, &target.authority, peer_addr);
 
     let path_and_query = parts
         .uri
@@ -537,6 +541,7 @@ async fn proxy_http_streaming(
             parts,
             body,
             &config,
+            &target,
             &metrics,
             &http_pool,
             retry_body_budget,
@@ -552,11 +557,18 @@ async fn proxy_http_streaming(
     // we do not blindly replay the request.
     let redacted_uri = redact_uri(&parts.uri);
     let deadline = Instant::now() + config.reconnect_timeout;
-    let mut sender = match connect_http_upstream_fresh(&config, deadline, shutdown.clone()).await {
+    let mut sender = match connect_http_upstream_fresh_to(
+        &config,
+        &target,
+        deadline,
+        shutdown.clone(),
+    )
+    .await
+    {
         Ok(sender) => sender,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+            warn!(error = %err, upstream = %target.authority, uri = %redacted_uri, "upstream HTTP connect failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -573,7 +585,7 @@ async fn proxy_http_streaming(
         }
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed");
+            warn!(error = %err, upstream = %target.authority, uri = %redacted_uri, "upstream HTTP request failed");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
@@ -609,7 +621,8 @@ pub async fn remint_ws_ticket_once(
     mint_cfg: &WsTicketMintConfig,
     credential: &MintCredential,
 ) -> Result<String, RemintError> {
-    let addr = config.upstream.socket_addr_string();
+    let target = config.handover_router.active_target();
+    let addr = target.socket_addr_string();
     let stream = TcpStream::connect(&addr)
         .await
         .map_err(|err| RemintError::Connect(format!("tcp connect to {addr} failed: {err}")))?;
@@ -630,7 +643,7 @@ pub async fn remint_ws_ticket_once(
 
     if let Some(ref host) = credential.host {
         req_builder = req_builder.header(HOST, host.clone());
-    } else if let Ok(host_val) = HeaderValue::from_str(&config.upstream.authority) {
+    } else if let Ok(host_val) = HeaderValue::from_str(&target.authority) {
         req_builder = req_builder.header(HOST, host_val);
     }
     if let Some(ref xfh) = credential.x_forwarded_host {
@@ -1667,10 +1680,12 @@ async fn proxy_hold_cached_http(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_idempotent_http(
     parts: http::request::Parts,
     body: Incoming,
     config: &RuntimeConfig,
+    target: &crate::config::UpstreamTarget,
     metrics: &Metrics,
     http_pool: &Arc<UpstreamHttpPool>,
     retry_body_budget: &Arc<RetryBodyBudget>,
@@ -1754,12 +1769,13 @@ async fn proxy_idempotent_http(
             );
         }
 
-        let (mut sender, reused) = if force_fresh {
-            match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
+        let use_pool = !force_fresh && !config.handover_router.is_enabled();
+        let (mut sender, reused) = if !use_pool {
+            match connect_http_upstream_fresh_to(config, target, deadline, shutdown.clone()).await {
                 Ok(sender) => (sender, false),
                 Err(err) => {
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+                    warn!(error = %err, upstream = %target.authority, uri = %redacted_uri, "upstream HTTP connect failed");
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream unavailable\n".to_string(),
@@ -1772,7 +1788,7 @@ async fn proxy_idempotent_http(
                 Ok(pair) => pair,
                 Err(err) => {
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+                    warn!(error = %err, upstream = %target.authority, uri = %redacted_uri, "upstream HTTP connect failed");
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream unavailable\n".to_string(),
@@ -1894,9 +1910,19 @@ async fn connect_http_upstream_pooled(
 async fn connect_http_upstream_fresh(
     config: &RuntimeConfig,
     deadline: Instant,
+    shutdown: watch::Receiver<bool>,
+) -> Result<SendRequest<ProxyBody>, String> {
+    let target = config.handover_router.active_target();
+    connect_http_upstream_fresh_to(config, &target, deadline, shutdown).await
+}
+
+async fn connect_http_upstream_fresh_to(
+    config: &RuntimeConfig,
+    target: &crate::config::UpstreamTarget,
+    deadline: Instant,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<SendRequest<ProxyBody>, String> {
-    let addr = config.upstream.socket_addr_string();
+    let addr = target.socket_addr_string();
     let mut delay = config.reconnect_initial;
 
     loop {

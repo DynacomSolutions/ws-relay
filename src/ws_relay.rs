@@ -307,11 +307,15 @@ pub async fn handle_websocket_upgrade(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let ws_uri = config.upstream.ws_uri(path_and_query);
+    let thread_id = crate::handover_routes::extract_thread_id_from_http(req.headers(), req.uri());
+    let target = config
+        .handover_router
+        .resolve_for_thread(thread_id.as_deref());
+    let ws_uri = target.ws_uri(path_and_query);
     let forwarded_headers = collect_forwarded_ws_headers(req.headers(), peer_addr);
 
     let mut spec = UpstreamConnectSpec {
-        socket_addr: config.upstream.socket_addr_string(),
+        socket_addr: target.socket_addr_string(),
         ws_uri,
         forwarded_headers,
         ticket_lease: None,
@@ -948,6 +952,36 @@ async fn connect_for_reconnect(
     metrics: &Metrics,
     attempt_deadline: Instant,
 ) -> Result<(UpstreamWs, http::Response<()>), UpstreamConnectError> {
+    // Re-resolve target on every handover reconnect so a finished pinned thread flips straight
+    // to Pod B (`activeTarget`), while a still-pinned thread stays on Pod A.
+    let reconnect_thread_id = {
+        let mut hmap = http::HeaderMap::new();
+        for (name, val) in &spec.forwarded_headers {
+            if name.as_str() == "x-t3-thread-id" {
+                hmap.insert(name.clone(), val.clone());
+            }
+        }
+        spec.ws_uri
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|u| crate::handover_routes::extract_thread_id_from_http(&hmap, &u))
+    };
+    let target = config
+        .handover_router
+        .resolve_for_thread(reconnect_thread_id.as_deref());
+    let reconnect_addr = target.socket_addr_string();
+    let base_ws_uri = if target.socket_addr_string() == spec.socket_addr {
+        spec.ws_uri.clone()
+    } else {
+        let pq = spec
+            .ws_uri
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|u| u.path_and_query().map(|p| p.as_str().to_string()))
+            .unwrap_or_else(|| "/".to_string());
+        target.ws_uri(&pq)
+    };
+
     if let (Some(lease), Some(mint_cfg)) = (&spec.ticket_lease, &config.ws_ticket_mint) {
         let mint_timeout = attempt_deadline.saturating_duration_since(Instant::now());
         if mint_timeout.is_zero() {
@@ -994,10 +1028,10 @@ async fn connect_for_reconnect(
             }
         };
 
-        let fresh_uri = replace_query_param(&spec.ws_uri, &mint_cfg.query_param, &fresh_ticket);
+        let fresh_uri = replace_query_param(&base_ws_uri, &mint_cfg.query_param, &fresh_ticket);
         let ws_timeout = attempt_deadline.saturating_duration_since(Instant::now());
         return connect_upstream_once_with_uri(
-            &spec.socket_addr,
+            &reconnect_addr,
             &fresh_uri,
             &spec.forwarded_headers,
             config,
@@ -1014,15 +1048,21 @@ async fn connect_for_reconnect(
     }
 
     let ws_timeout = attempt_deadline.saturating_duration_since(Instant::now());
-    connect_upstream_once(spec, config, ws_timeout)
-        .await
-        .map_err(|err| {
-            if is_non_retryable_ws_connect_error(&err) {
-                UpstreamConnectError::NonRetryable(err.to_string())
-            } else {
-                UpstreamConnectError::Retryable(err.to_string())
-            }
-        })
+    connect_upstream_once_with_uri(
+        &reconnect_addr,
+        &base_ws_uri,
+        &spec.forwarded_headers,
+        config,
+        ws_timeout,
+    )
+    .await
+    .map_err(|err| {
+        if is_non_retryable_ws_connect_error(&err) {
+            UpstreamConnectError::NonRetryable(err.to_string())
+        } else {
+            UpstreamConnectError::Retryable(err.to_string())
+        }
+    })
 }
 
 enum ReconnectOutcome {

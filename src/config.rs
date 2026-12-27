@@ -321,10 +321,22 @@ pub struct Config {
         default_value_t = 256
     )]
     pub hold_cache_max_options_entries: usize,
+
+    /// Optional URL of `t3-init`'s `/handover-routes` endpoint for instant blue-green cutover
+    /// with active-thread pinning (for example `http://t3-hq.t3-cluster.svc.cluster.local:3774/handover-routes`).
+    /// When set, new connections, MCP requests, and unpinned threads cut over immediately to
+    /// `activeTarget` (Pod B), while threads listed in `pinnedThreads` stay pinned to their
+    /// draining pod (Pod A) until each turn completes.
+    #[arg(long, env = "WS_RELAY_HANDOVER_ROUTES_URL")]
+    pub handover_routes_url: Option<String>,
+
+    /// Poll interval in milliseconds for `--handover-routes-url`.
+    #[arg(long, env = "WS_RELAY_HANDOVER_ROUTES_POLL_MS", default_value_t = 500)]
+    pub handover_routes_poll_ms: u64,
 }
 
 /// Parsed upstream connection details.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamTarget {
     pub host: String,
     pub port: u16,
@@ -456,6 +468,9 @@ pub struct RuntimeConfig {
     pub app_ping_pong: Option<AppPingPongConfig>,
     pub ws_ticket_mint: Option<WsTicketMintConfig>,
     pub hold_cache: Option<HoldCacheConfig>,
+    pub handover_routes_url: Option<String>,
+    pub handover_routes_poll_interval: Duration,
+    pub handover_router: std::sync::Arc<crate::handover_routes::HandoverRouter>,
 }
 
 impl RuntimeConfig {
@@ -653,6 +668,20 @@ impl RuntimeConfig {
             return Err("--tcp-keepalive-interval-secs must be greater than 0".into());
         }
 
+        let handover_routes_url = cfg
+            .handover_routes_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let handover_routes_poll_interval =
+            Duration::from_millis(cfg.handover_routes_poll_ms.max(100));
+        let handover_router = std::sync::Arc::new(crate::handover_routes::HandoverRouter::new(
+            upstream.clone(),
+            handover_routes_url.clone(),
+            handover_routes_poll_interval,
+        ));
+
         Ok(Self {
             upstream,
             record_matchers,
@@ -698,6 +727,9 @@ impl RuntimeConfig {
             app_ping_pong,
             ws_ticket_mint,
             hold_cache,
+            handover_routes_url,
+            handover_routes_poll_interval,
+            handover_router,
         })
     }
 }
