@@ -1305,8 +1305,11 @@ async fn fetch_hold_cached_live(
                             };
                         }
                         Err(_) => {
+                            if let Some(flag) = connected {
+                                flag.store(false, Ordering::Release);
+                            }
                             last_err = "timed out reading upstream response body".to_string();
-                            break;
+                            force_fresh = true;
                         }
                         Ok(Err(err)) => {
                             if let Some(flag) = connected {

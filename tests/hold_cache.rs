@@ -1848,3 +1848,92 @@ async fn hold_cache_options_isolates_tenants_by_host_and_get_isolates_forwarded_
     let _ = relay_stop.send(true);
     let _ = relay_task.await;
 }
+
+#[tokio::test]
+async fn cold_hold_cache_retries_after_body_read_timeout_within_reconnect_window() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = Arc::clone(&attempts);
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((mut stream, _)) = accept_res else { break; };
+                    let attempts_clone = Arc::clone(&attempts_clone);
+                    let mut stop_rx = pod_rx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let attempt = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            // Send headers claiming a 10-byte body, then stall without sending
+                            // the body so the relay hits http_body_read_timeout.
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stop_rx.changed().await;
+                        } else {
+                            let body = b"recovered!";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--http-body-read-timeout-ms",
+        "180",
+        "--http-retry-delay-ms",
+        "50",
+        "--reconnect-max-ms",
+        "200",
+        "--reconnect-timeout-ms",
+        "1500",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    let (status, _, body) = send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"recovered!");
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected cold hold-cache request to retry after body timeout"
+    );
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
