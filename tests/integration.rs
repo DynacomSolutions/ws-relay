@@ -3371,3 +3371,232 @@ async fn shared_global_handover_buffer_budget_caps_concurrent_sessions_and_relea
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }
+
+#[tokio::test]
+async fn metrics_count_initial_connect_failures_and_handover_client_disconnects() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let dead_upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_upstream_addr = dead_upstream_listener.local_addr().unwrap();
+    drop(dead_upstream_listener);
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{dead_upstream_addr}"),
+        "--reconnect-initial-ms",
+        "50",
+        "--reconnect-max-ms",
+        "100",
+        "--reconnect-timeout-ms",
+        "5000",
+        "--ws-connect-timeout-ms",
+        "200",
+    ]))
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let parse_counter = |text: &str, name: &str| -> Option<u64> {
+        let prefix = format!("{name} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.trim().parse::<u64>().ok())
+    };
+
+    // 1. Initial connect to a dead upstream returns 502 and increments initial_connect_failures_total.
+    let err = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .expect_err("expected initial ws upgrade to fail");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        }
+        other => panic!("expected HTTP 502 error, got: {other:?}"),
+    }
+
+    let (_, metrics_text) = http_get(relay_addr, "/metrics").await;
+    assert_eq!(
+        parse_counter(&metrics_text, "ws_relay_initial_connect_failures_total"),
+        Some(1)
+    );
+
+    // 2. Connect to a live upstream, trigger handover, then disconnect client during the hold.
+    let listener = TcpListener::bind(dead_upstream_addr).await.unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Restart,
+                reason: "restart".into(),
+            }))
+            .await;
+        drop(ws);
+        drop(listener);
+    });
+
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .expect("connect to live upstream via relay");
+    backend_task.await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = client.close(None).await;
+    drop(client);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (_, text) = http_get(relay_addr, "/metrics").await;
+        if parse_counter(&text, "ws_relay_handover_client_disconnects_total") == Some(1) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected ws_relay_handover_client_disconnects_total == 1, last metrics:\n{text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn shutdown_during_initial_connect_does_not_increment_initial_connect_failures() {
+    use clap::Parser;
+
+    let dead_upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_upstream_addr = dead_upstream_listener.local_addr().unwrap();
+    drop(dead_upstream_listener);
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{dead_upstream_addr}"),
+        "--reconnect-initial-ms",
+        "100",
+        "--reconnect-max-ms",
+        "200",
+        "--reconnect-timeout-ms",
+        "5000",
+        "--ws-connect-timeout-ms",
+        "500",
+    ]))
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    // Trigger shutdown immediately after starting an initial WS upgrade that is retrying.
+    let connect_task = tokio::spawn(async move {
+        tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws")).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = shutdown_tx.send(true);
+
+    let err = connect_task
+        .await
+        .unwrap()
+        .expect_err("expected initial ws upgrade to fail during shutdown");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        other => panic!("expected HTTP 503 error during shutdown, got: {other:?}"),
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+#[tokio::test]
+async fn handover_oversized_client_frame_does_not_count_as_client_disconnect() {
+    use clap::Parser;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{upstream_addr}"),
+        "--max-ws-message-bytes",
+        "64",
+        "--max-ws-frame-bytes",
+        "64",
+        "--reconnect-initial-ms",
+        "100",
+        "--reconnect-max-ms",
+        "200",
+        "--reconnect-timeout-ms",
+        "3000",
+        "--ws-connect-timeout-ms",
+        "200",
+    ]))
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let backend_task = tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Restart,
+                reason: "restart".into(),
+            }))
+            .await;
+        drop(ws);
+        drop(upstream_listener);
+    });
+
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .expect("connect to live upstream via relay");
+    backend_task.await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Send a frame larger than max_ws_message_bytes (64 bytes) while relay is holding handover.
+    let _ = client.send(Message::Text("x".repeat(128).into())).await;
+
+    // Wait for the relay to close the client with 1009 (Size).
+    let close_msg = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .expect("expected close frame")
+        .expect("stream item")
+        .expect("ws message");
+    match close_msg {
+        Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Size),
+        other => panic!("expected Close(Size), got: {other:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, text) = http_get(relay_addr, "/metrics").await;
+    assert!(
+        text.contains("ws_relay_handover_client_disconnects_total 0"),
+        "relay-initiated 1009 close should not count as client disconnect:\n{text}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}

@@ -9,6 +9,8 @@ pub struct Metrics {
     pub upstream_reconnects_total: AtomicU64,
     pub seamless_handovers_total: AtomicU64,
     pub failed_handovers_total: AtomicU64,
+    pub initial_connect_failures_total: AtomicU64,
+    pub handover_client_disconnects_total: AtomicU64,
     pub orphaned_requests_total: AtomicU64,
     pub buffered_drops_total: AtomicU64,
     pub hold_app_pongs_total: AtomicU64,
@@ -76,6 +78,35 @@ impl Metrics {
             out,
             "ws_relay_failed_handovers_total {}",
             self.failed_handovers_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_initial_connect_failures_total Total initial upstream WebSocket connection failures (including upstream HTTP rejections such as 4xx)."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ws_relay_initial_connect_failures_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "ws_relay_initial_connect_failures_total {}",
+            self.initial_connect_failures_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP ws_relay_handover_client_disconnects_total Total downstream clients that disconnected during an upstream handover."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE ws_relay_handover_client_disconnects_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "ws_relay_handover_client_disconnects_total {}",
+            self.handover_client_disconnects_total
+                .load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
@@ -181,5 +212,25 @@ impl Metrics {
         );
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_prometheus_includes_initial_connect_and_handover_disconnect_counters() {
+        let metrics = Metrics::default();
+        metrics
+            .initial_connect_failures_total
+            .fetch_add(3, Ordering::Relaxed);
+        metrics
+            .handover_client_disconnects_total
+            .fetch_add(2, Ordering::Relaxed);
+
+        let rendered = metrics.render_prometheus();
+        assert!(rendered.contains("ws_relay_initial_connect_failures_total 3\n"));
+        assert!(rendered.contains("ws_relay_handover_client_disconnects_total 2\n"));
     }
 }
