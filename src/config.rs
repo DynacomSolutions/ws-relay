@@ -176,11 +176,13 @@ pub struct Config {
     )]
     pub handover_close_codes: Vec<u16>,
 
-    /// Connect retry attempts for idempotent HTTP requests.
+    /// Legacy retry count flag retained for CLI compatibility; idempotent HTTP retries use
+    /// bounded exponential backoff across the full `--reconnect-timeout-ms` handover window.
     #[arg(long, env = "WS_RELAY_HTTP_RETRY_ATTEMPTS", default_value_t = 3)]
     pub http_retry_attempts: usize,
 
-    /// Initial retry delay in milliseconds for idempotent HTTP connect retries.
+    /// Initial retry delay in milliseconds for idempotent HTTP retries (doubles up to
+    /// `--reconnect-max-ms` until `--reconnect-timeout-ms` expires).
     #[arg(long, env = "WS_RELAY_HTTP_RETRY_DELAY_MS", default_value_t = 50)]
     pub http_retry_delay_ms: u64,
 
@@ -318,7 +320,11 @@ impl UpstreamTarget {
         let scheme = uri.scheme_str().unwrap_or("http");
         let (default_port, ws_scheme) = match scheme {
             "http" | "ws" => (80, "ws"),
-            "https" | "wss" => (443, "wss"),
+            "https" | "wss" => {
+                return Err(format!(
+                    "unsupported upstream scheme '{scheme}': TLS upstreams are not supported (use plain http:// or ws://)"
+                ));
+            }
             other => return Err(format!("unsupported upstream scheme '{other}'")),
         };
         let authority = uri
@@ -326,12 +332,11 @@ impl UpstreamTarget {
             .ok_or_else(|| format!("upstream URI '{raw}' is missing a host"))?;
         let host = authority.host().to_string();
         let port = authority.port_u16().unwrap_or(default_port);
-        let authority_str =
-            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
-            };
+        let authority_str = if port == 80 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
         Ok(Self {
             host,
             port,
@@ -663,6 +668,32 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_target_rejects_tls_schemes() {
+        for raw in [
+            "https://example.com",
+            "https://127.0.0.1:8443",
+            "wss://example.com/ws",
+            "wss://127.0.0.1:8443",
+        ] {
+            let err = UpstreamTarget::parse(raw).expect_err(&format!("expected {raw} to fail"));
+            assert!(
+                err.contains("TLS upstreams are not supported"),
+                "unexpected error for {raw}: {err}"
+            );
+        }
+
+        let http_target = UpstreamTarget::parse("http://127.0.0.1:3773").unwrap();
+        assert_eq!(http_target.host, "127.0.0.1");
+        assert_eq!(http_target.port, 3773);
+        assert_eq!(http_target.ws_scheme, "ws");
+
+        let ws_target = UpstreamTarget::parse("ws://example.com").unwrap();
+        assert_eq!(ws_target.port, 80);
+        assert_eq!(ws_target.authority, "example.com");
+        assert_eq!(ws_target.ws_scheme, "ws");
+    }
 
     #[test]
     fn app_ping_pong_config_requires_pair_and_non_empty_values() {

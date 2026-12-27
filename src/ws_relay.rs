@@ -402,7 +402,6 @@ fn collect_forwarded_ws_headers(
     peer_addr: SocketAddr,
 ) -> Vec<(HeaderName, HeaderValue)> {
     let mut out = Vec::new();
-    let mut existing_xff: Option<String> = None;
     let mut has_xfh = false;
 
     let incoming_host = headers
@@ -427,13 +426,8 @@ fn collect_forwarded_ws_headers(
                 | "proxy-connection"
                 | "te"
                 | "trailers"
+                | "x-forwarded-for"
         ) {
-            continue;
-        }
-        if lower == "x-forwarded-for" {
-            if let Ok(s) = value.to_str() {
-                existing_xff = Some(s.to_string());
-            }
             continue;
         }
         if lower == "x-forwarded-host" {
@@ -455,10 +449,7 @@ fn collect_forwarded_ws_headers(
         out.push((HOST, host_val));
     }
 
-    let xff_val = match existing_xff {
-        Some(prev) if !prev.is_empty() => format!("{prev}, {}", peer_addr.ip()),
-        _ => peer_addr.ip().to_string(),
-    };
+    let xff_val = crate::http_proxy::format_forwarded_for(headers, peer_addr);
     if let Ok(hv) = HeaderValue::from_str(&xff_val) {
         out.push((HeaderName::from_static("x-forwarded-for"), hv));
     }
@@ -1884,5 +1875,27 @@ mod tests {
         assert_eq!(sample[2], format!("{}...", "é".repeat(61)));
         assert_eq!(sample[2].chars().count(), MAX_LOGGED_ORPHANED_ID_CHARS);
         assert_eq!(sample[9], "req-9");
+    }
+
+    #[test]
+    fn collect_forwarded_ws_headers_joins_repeated_xff_lines() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("6.6.6.6"),
+        );
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+
+        let forwarded = collect_forwarded_ws_headers(&headers, peer);
+        let xff_vals: Vec<&str> = forwarded
+            .iter()
+            .filter(|(k, _)| k.as_str() == "x-forwarded-for")
+            .map(|(_, v)| v.to_str().unwrap())
+            .collect();
+        assert_eq!(xff_vals, vec!["6.6.6.6, 203.0.113.9, 10.0.0.5"]);
     }
 }
