@@ -82,7 +82,7 @@ impl Metrics {
 
         let _ = writeln!(
             out,
-            "# HELP ws_relay_initial_connect_failures_total Total initial upstream WebSocket connection failures."
+            "# HELP ws_relay_initial_connect_failures_total Total initial upstream WebSocket connection failures (including upstream HTTP rejections such as 4xx)."
         );
         let _ = writeln!(
             out,

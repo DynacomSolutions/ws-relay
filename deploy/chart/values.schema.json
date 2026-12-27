@@ -32,11 +32,11 @@
     "maxRecordedBytes": { "type": "integer", "minimum": 0 },
     "maxBufferFrames": { "type": "integer", "minimum": 0 },
     "maxBufferBytes": { "type": "integer", "minimum": 0 },
-    "maxTotalBufferBytes": { "type": "integer", "minimum": 0 },
-    "maxWsMessageBytes": { "type": "integer", "minimum": 0 },
-    "maxWsFrameBytes": { "type": "integer", "minimum": 0 },
-    "maxInflightRequests": { "type": "integer", "minimum": 0 },
-    "maxInflightRequestBytes": { "type": "integer", "minimum": 0 },
+    "maxTotalBufferBytes": { "type": "integer", "minimum": 1 },
+    "maxWsMessageBytes": { "type": "integer", "minimum": 1 },
+    "maxWsFrameBytes": { "type": "integer", "minimum": 1 },
+    "maxInflightRequests": { "type": "integer", "minimum": 1 },
+    "maxInflightRequestBytes": { "type": "integer", "minimum": 1 },
     "reconnectInitialMs": { "type": "integer", "minimum": 0 },
     "reconnectMaxMs": { "type": "integer", "minimum": 0 },
     "reconnectTimeoutMs": { "type": "integer", "minimum": 0 },
@@ -81,7 +81,15 @@
     "holdCacheMaxOptionsEntries": { "type": "integer", "minimum": 0 },
     "extraEnv": {
       "type": "array",
-      "items": { "type": "object" }
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "value": { "type": "string" },
+          "valueFrom": { "type": "object" }
+        }
+      }
     },
     "logLevel": { "type": "string" },
     "minReadySeconds": { "type": "integer", "minimum": 0 },

@@ -7,6 +7,16 @@
 {{- if eq $healthPort 8080 -}}
 {{- fail "healthPort must not equal the main listener port (8080)" -}}
 {{- end -}}
+{{- $maxWsMsg := int64 .Values.maxWsMessageBytes -}}
+{{- $maxWsFrame := int64 .Values.maxWsFrameBytes -}}
+{{- if gt $maxWsFrame $maxWsMsg -}}
+{{- fail (printf "maxWsFrameBytes (%d) must not exceed maxWsMessageBytes (%d)" $maxWsFrame $maxWsMsg) -}}
+{{- end -}}
+{{- range .Values.extraEnv -}}
+{{- if hasPrefix "WS_RELAY_" .name -}}
+{{- fail (printf "extraEnv entry %q conflicts with chart-managed WS_RELAY_* environment variables" .name) -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -2,7 +2,8 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/dynacomsolutions/ws-relay
-  pullPolicy: IfNotPresent
+  # Default Always because Chart.yaml appVersion tracks the mutable "main" tag.
+  pullPolicy: Always
   tag: ""
 
 imagePullSecrets: []
@@ -38,6 +39,7 @@ reconnectMaxMs: 500
 reconnectTimeoutMs: 30000
 wsConnectTimeoutMs: 5000
 reconnectStableMs: 5000
+# Close codes that trigger reconnect handover. An empty list falls back to the binary defaults.
 handoverCloseCodes:
   - 1001
   - 1006

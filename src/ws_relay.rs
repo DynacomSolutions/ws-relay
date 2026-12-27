@@ -314,7 +314,11 @@ pub async fn handle_websocket_upgrade(
     .await
     {
         Ok(pair) => pair,
-        Err(err) => {
+        Err(InitialConnectError::ShuttingDown) => {
+            debug!(upstream = %spec.redacted_uri(), "initial upstream websocket connect aborted due to shutdown");
+            return text_response(StatusCode::SERVICE_UNAVAILABLE, "relay shutting down\n");
+        }
+        Err(InitialConnectError::Failed(err)) => {
             metrics
                 .initial_connect_failures_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -524,21 +528,28 @@ impl ReconnectBackoff {
     }
 }
 
+enum InitialConnectError {
+    ShuttingDown,
+    Failed(String),
+}
+
 async fn connect_initial_upstream(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), InitialConnectError> {
     let deadline = Instant::now() + config.reconnect_timeout;
     let mut delay = config.reconnect_initial;
 
     loop {
         if *shutdown.borrow() {
-            return Err("relay shutting down".to_string());
+            return Err(InitialConnectError::ShuttingDown);
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err("initial upstream websocket connect timed out".to_string());
+            return Err(InitialConnectError::Failed(
+                "initial upstream websocket connect timed out".to_string(),
+            ));
         }
         let attempt_timeout = deadline
             .saturating_duration_since(now)
@@ -554,7 +565,7 @@ async fn connect_initial_upstream(
                         Ok(pair) => return Ok(pair),
                         Err(err) => {
                             if is_non_retryable_ws_handshake_error(&err) {
-                                return Err(err);
+                                return Err(InitialConnectError::Failed(err));
                             }
                             break err;
                         }
@@ -562,7 +573,7 @@ async fn connect_initial_upstream(
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        return Err("relay shutting down".to_string());
+                        return Err(InitialConnectError::ShuttingDown);
                     }
                 }
             }
@@ -570,14 +581,14 @@ async fn connect_initial_upstream(
 
         let now = Instant::now();
         if now >= deadline {
-            return Err(last_err);
+            return Err(InitialConnectError::Failed(last_err));
         }
         let sleep_for = delay.min(deadline - now);
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    return Err("relay shutting down".to_string());
+                    return Err(InitialConnectError::ShuttingDown);
                 }
             }
         }
@@ -1055,25 +1066,26 @@ async fn sleep_during_handover(
     buffer: &mut FrameBuffer,
     metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
-) -> bool {
+) -> HandoverDownstreamState {
     let sleep_fut = tokio::time::sleep(wait);
     tokio::pin!(sleep_fut);
 
     loop {
         tokio::select! {
-            _ = &mut sleep_fut => return true,
+            _ = &mut sleep_fut => return HandoverDownstreamState::Open,
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = downstream.send(Message::Close(Some(CloseFrame {
                         code: CloseCode::Away,
                         reason: "relay shutting down".into(),
                     }))).await;
-                    return false;
+                    return HandoverDownstreamState::RelayClosed;
                 }
             }
             down_item = downstream.next() => {
-                if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
-                    return false;
+                let state = handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await;
+                if state != HandoverDownstreamState::Open {
+                    return state;
                 }
             }
         }
@@ -1097,17 +1109,23 @@ async fn reconnect_upstream(
         let now = Instant::now();
         if now < deadline {
             let wait = backoff.next_delay().min(deadline - now);
-            if !sleep_during_handover(
+            match sleep_during_handover(
                 wait, downstream, config, recorder, buffer, metrics, shutdown,
             )
             .await
             {
-                if !*shutdown.borrow() {
-                    metrics
-                        .handover_client_disconnects_total
-                        .fetch_add(1, Ordering::Relaxed);
+                HandoverDownstreamState::Open => {}
+                HandoverDownstreamState::ClientDisconnected => {
+                    if !*shutdown.borrow() {
+                        metrics
+                            .handover_client_disconnects_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return ReconnectOutcome::DownstreamClosed;
                 }
-                return ReconnectOutcome::DownstreamClosed;
+                HandoverDownstreamState::RelayClosed => {
+                    return ReconnectOutcome::DownstreamClosed;
+                }
             }
         }
     }
@@ -1136,11 +1154,17 @@ async fn reconnect_upstream(
                     }
                 }
                 down_item = downstream.next() => {
-                    if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
-                        metrics
-                            .handover_client_disconnects_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        return ReconnectOutcome::DownstreamClosed;
+                    match handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
+                        HandoverDownstreamState::Open => {}
+                        HandoverDownstreamState::ClientDisconnected => {
+                            metrics
+                                .handover_client_disconnects_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
+                        HandoverDownstreamState::RelayClosed => {
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
                     }
                 }
             }
@@ -1233,17 +1257,23 @@ async fn reconnect_upstream(
             break;
         }
         let wait = backoff.next_delay().min(deadline - now);
-        if !sleep_during_handover(
+        match sleep_during_handover(
             wait, downstream, config, recorder, buffer, metrics, shutdown,
         )
         .await
         {
-            if !*shutdown.borrow() {
-                metrics
-                    .handover_client_disconnects_total
-                    .fetch_add(1, Ordering::Relaxed);
+            HandoverDownstreamState::Open => {}
+            HandoverDownstreamState::ClientDisconnected => {
+                if !*shutdown.borrow() {
+                    metrics
+                        .handover_client_disconnects_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return ReconnectOutcome::DownstreamClosed;
             }
-            return ReconnectOutcome::DownstreamClosed;
+            HandoverDownstreamState::RelayClosed => {
+                return ReconnectOutcome::DownstreamClosed;
+            }
         }
     }
 
@@ -1260,6 +1290,13 @@ async fn reconnect_upstream(
     ReconnectOutcome::DownstreamClosed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoverDownstreamState {
+    Open,
+    ClientDisconnected,
+    RelayClosed,
+}
+
 async fn handle_downstream_during_handover(
     downstream: &mut DownstreamWs,
     item: Option<Result<Message, tungstenite::Error>>,
@@ -1267,18 +1304,28 @@ async fn handle_downstream_during_handover(
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
     metrics: &Metrics,
-) -> bool {
+) -> HandoverDownstreamState {
     match item {
-        Some(Ok(Message::Ping(payload))) => downstream.send(Message::Pong(payload)).await.is_ok(),
-        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => true,
+        Some(Ok(Message::Ping(payload))) => {
+            if downstream.send(Message::Pong(payload)).await.is_ok() {
+                HandoverDownstreamState::Open
+            } else {
+                HandoverDownstreamState::ClientDisconnected
+            }
+        }
+        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => HandoverDownstreamState::Open,
         Some(Ok(Message::Close(frame))) => {
             let _ = downstream.send(Message::Close(frame)).await;
-            false
+            HandoverDownstreamState::ClientDisconnected
         }
         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
             if let Some(pong) = config.match_app_ping(&msg) {
                 metrics.hold_app_pongs_total.fetch_add(1, Ordering::Relaxed);
-                return downstream.send(pong).await.is_ok();
+                return if downstream.send(pong).await.is_ok() {
+                    HandoverDownstreamState::Open
+                } else {
+                    HandoverDownstreamState::ClientDisconnected
+                };
             }
             if recorder.observe(&msg) == ObserveOutcome::Ignored {
                 let dropped = buffer.push(msg);
@@ -1288,7 +1335,7 @@ async fn handle_downstream_during_handover(
                         .fetch_add(dropped, Ordering::Relaxed);
                 }
             }
-            true
+            HandoverDownstreamState::Open
         }
         Some(Err(err)) if is_message_too_long(&err) => {
             warn!(error = %err, "downstream websocket message exceeded size limit during handover; closing with 1009");
@@ -1298,9 +1345,9 @@ async fn handle_downstream_during_handover(
                     reason: "message too big".into(),
                 })))
                 .await;
-            false
+            HandoverDownstreamState::RelayClosed
         }
-        None | Some(Err(_)) => false,
+        None | Some(Err(_)) => HandoverDownstreamState::ClientDisconnected,
     }
 }
 
