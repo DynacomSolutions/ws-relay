@@ -62,8 +62,8 @@ Every CLI flag also accepts an environment variable:
 | `--ws-connect-timeout-ms` | `WS_RELAY_WS_CONNECT_TIMEOUT_MS` | `5000` | Per-attempt timeout in milliseconds for upstream WebSocket TCP connect, handshake, and replay |
 | `--reconnect-stable-ms` | `WS_RELAY_RECONNECT_STABLE_MS` | `5000` | Minimum time in milliseconds a reconnected upstream must stay healthy before reconnect backoff resets and `ws_relay_seamless_handovers_total` increments |
 | `--handover-close-codes` | `WS_RELAY_HANDOVER_CLOSE_CODES` | `1001,1006,1012,1013` | Comma-separated upstream WebSocket close codes that trigger handover instead of forwarding to downstream |
-| `--http-retry-attempts` | `WS_RELAY_HTTP_RETRY_ATTEMPTS` | `3` | Connect retry attempts for idempotent HTTP methods |
-| `--http-retry-delay-ms` | `WS_RELAY_HTTP_RETRY_DELAY_MS` | `50` | Initial retry delay for idempotent HTTP connect retries |
+| `--http-retry-attempts` | `WS_RELAY_HTTP_RETRY_ATTEMPTS` | `3` | Legacy flag retained for CLI compatibility; idempotent HTTP retries cover the full `--reconnect-timeout-ms` handover window |
+| `--http-retry-delay-ms` | `WS_RELAY_HTTP_RETRY_DELAY_MS` | `50` | Initial retry delay in milliseconds for idempotent HTTP retries (doubles up to `--reconnect-max-ms` until `--reconnect-timeout-ms` expires) |
 | `--health-path` | `WS_RELAY_HEALTH_PATH` | `/healthz` | Liveness probe path |
 | `--ready-path` | `WS_RELAY_READY_PATH` | `/readyz` | Readiness probe path |
 | `--metrics-path` | `WS_RELAY_METRICS_PATH` | `/metrics` | Prometheus metrics path |
@@ -109,6 +109,7 @@ When `--record-key-field` is set, an unsubscribe frame clears only recorded fram
 - `ws_relay_http_requests_total`
 - `ws_relay_http_errors_total`
 - `ws_relay_hold_cache_hits_total`
+- `ws_relay_hold_cache_slow_hits_total`
 - `ws_relay_hold_cache_options_hits_total`
 
 ## Kubernetes deployment

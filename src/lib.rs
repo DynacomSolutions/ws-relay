@@ -26,7 +26,9 @@ use tracing::{debug, info, warn};
 
 use crate::config::{MIN_HTTP_MAX_BUF_BYTES, RuntimeConfig};
 use crate::hold_cache::HoldCacheStore;
-use crate::http_proxy::{ProxyBody, RetryBodyBudget, handle_readyz, handle_request};
+use crate::http_proxy::{
+    ProxyBody, RetryBodyBudget, UpstreamHttpPool, handle_readyz, handle_request,
+};
 use crate::metrics::Metrics;
 use crate::recorder::GlobalHandoverBufferBudget;
 use crate::ticket_store::WsTicketStore;
@@ -218,6 +220,7 @@ pub async fn serve_with_ticket_store_and_health_listener(
     let health_semaphore = Arc::new(Semaphore::new(HEALTH_LISTENER_MAX_CONNECTIONS));
     let health_path: Arc<str> = Arc::from(config.health_path.as_str());
     let retry_body_budget = Arc::new(RetryBodyBudget::new(config.max_total_http_retry_body_bytes));
+    let http_pool = Arc::new(UpstreamHttpPool::default());
     let handover_buffer_budget = Arc::new(GlobalHandoverBufferBudget::new(
         config.max_total_buffer_bytes,
     ));
@@ -388,6 +391,7 @@ pub async fn serve_with_ticket_store_and_health_listener(
                             let m = Arc::clone(&metrics);
                             let ts = ticket_store.clone();
                             let hc = hold_cache.clone();
+                            let pool = Arc::clone(&http_pool);
                             let budget = Arc::clone(&retry_body_budget);
                             let ws_buffer_budget = Arc::clone(&handover_buffer_budget);
                             let mut conn_shutdown = shutdown_rx.clone();
@@ -410,6 +414,7 @@ pub async fn serve_with_ticket_store_and_health_listener(
                                             Arc::clone(&m),
                                             ts.clone(),
                                             hc.clone(),
+                                            Arc::clone(&pool),
                                             Arc::clone(&budget),
                                             Arc::clone(&ws_buffer_budget),
                                             svc_shutdown.clone(),

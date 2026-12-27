@@ -1,29 +1,264 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, HeaderName, HeaderValue, ORIGIN,
+    TRANSFER_ENCODING,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::config::{HoldCacheConfig, RuntimeConfig, WsTicketMintConfig};
-use crate::hold_cache::{HoldCacheKey, HoldCacheStore, filter_options_cache_headers};
+use crate::hold_cache::{
+    CachedResponse, HoldCacheKey, HoldCacheStore, RefreshOutcome, RefreshRole,
+    filter_options_cache_headers,
+};
 use crate::metrics::Metrics;
 use crate::recorder::GlobalHandoverBufferBudget;
 use crate::ticket_store::{MintCredential, WsTicketStore, extract_ticket_from_json};
 use crate::ws_relay::{handle_websocket_upgrade, is_websocket_upgrade, redact_uri};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+/// Default maximum number of idle HTTP/1.1 upstream keep-alive connections retained in the pool.
+pub const DEFAULT_HTTP_POOL_MAX_IDLE: usize = 32;
+
+/// Default maximum time an idle HTTP/1.1 upstream connection remains eligible for reuse.
+pub const DEFAULT_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time to wait for response headers on a reused pooled HTTP/1.1 connection before
+/// treating the socket as dead/blackholed and retrying on a fresh connection.
+const POOLED_SEND_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn pooled_header_wait_timeout(remaining: Duration) -> Duration {
+    let half = remaining / 2;
+    let budget = if half.is_zero() { remaining } else { half };
+    POOLED_SEND_HEADER_TIMEOUT.min(budget)
+}
+
+struct PooledSender {
+    sender: SendRequest<ProxyBody>,
+    idle_since: Instant,
+}
+
+/// Lightweight HTTP/1.1 keep-alive connection pool for a single upstream target.
+#[derive(Debug)]
+pub struct UpstreamHttpPool {
+    max_idle: usize,
+    idle_timeout: Duration,
+    idle: Mutex<Vec<PooledSender>>,
+}
+
+impl std::fmt::Debug for PooledSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledSender")
+            .field("idle_since", &self.idle_since)
+            .finish()
+    }
+}
+
+impl Default for UpstreamHttpPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_HTTP_POOL_MAX_IDLE, DEFAULT_HTTP_POOL_IDLE_TIMEOUT)
+    }
+}
+
+impl UpstreamHttpPool {
+    pub fn new(max_idle: usize, idle_timeout: Duration) -> Self {
+        Self {
+            max_idle,
+            idle_timeout,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn idle_len(&self) -> usize {
+        self.idle.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn checkout(&self) -> Option<SendRequest<ProxyBody>> {
+        let now = Instant::now();
+        let mut guard = self.idle.lock().ok()?;
+        while let Some(entry) = guard.pop() {
+            if now.duration_since(entry.idle_since) > self.idle_timeout {
+                continue;
+            }
+            if entry.sender.is_closed() || !entry.sender.is_ready() {
+                continue;
+            }
+            return Some(entry.sender);
+        }
+        None
+    }
+
+    fn checkin(&self, sender: SendRequest<ProxyBody>) {
+        if self.max_idle == 0 || sender.is_closed() {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut guard) = self.idle.lock() {
+            guard.retain(|entry| {
+                now.duration_since(entry.idle_since) <= self.idle_timeout
+                    && !entry.sender.is_closed()
+            });
+            if guard.len() >= self.max_idle {
+                guard.remove(0);
+            }
+            guard.push(PooledSender {
+                sender,
+                idle_since: now,
+            });
+        }
+    }
+}
+
+/// Body wrapper that returns a keep-alive HTTP/1.1 upstream `SendRequest` to the pool once the
+/// response body reaches clean EOF. If dropped early or on error, the connection is discarded.
+struct PooledResponseBody<B> {
+    inner: B,
+    pool: Option<Arc<UpstreamHttpPool>>,
+    sender: Option<SendRequest<ProxyBody>>,
+}
+
+impl<B> PooledResponseBody<B> {
+    fn new(inner: B, pool: Arc<UpstreamHttpPool>, sender: SendRequest<ProxyBody>) -> Self {
+        Self {
+            inner,
+            pool: Some(pool),
+            sender: Some(sender),
+        }
+    }
+
+    fn return_sender(&mut self) {
+        if let (Some(pool), Some(sender)) = (self.pool.take(), self.sender.take()) {
+            pool.checkin(sender);
+        }
+    }
+
+    fn discard_sender(&mut self) {
+        self.pool.take();
+        self.sender.take();
+    }
+}
+
+impl<B> Body for PooledResponseBody<B>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Unpin,
+{
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        match &poll {
+            Poll::Ready(None) => self.return_sender(),
+            Poll::Ready(Some(Err(_))) => self.discard_sender(),
+            _ => {}
+        }
+        if matches!(poll, Poll::Ready(Some(Ok(_)))) && self.inner.is_end_stream() {
+            self.return_sender();
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Body wrapper that replays already-collected prefix bytes before streaming the rest of the live
+/// upstream response body without buffering or returning 502.
+struct PrefixThenBody<B> {
+    prefix: Option<Bytes>,
+    first_overflow: Option<Bytes>,
+    rest: B,
+}
+
+impl<B> PrefixThenBody<B> {
+    fn new(prefix: Bytes, first_overflow: Option<Bytes>, rest: B) -> Self {
+        Self {
+            prefix: (!prefix.is_empty()).then_some(prefix),
+            first_overflow: first_overflow.filter(|b| !b.is_empty()),
+            rest,
+        }
+    }
+}
+
+impl<B> Body for PrefixThenBody<B>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Unpin,
+{
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(chunk) = self.prefix.take() {
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        if let Some(chunk) = self.first_overflow.take() {
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_none() && self.first_overflow.is_none() && self.rest.is_end_stream()
+    }
+}
+
+fn empty_proxy_body() -> ProxyBody {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn bytes_proxy_body(bytes: Bytes) -> ProxyBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+fn finish_buffered_sender(pool: &Arc<UpstreamHttpPool>, sender: SendRequest<ProxyBody>) {
+    pool.checkin(sender);
+}
+
+fn wrap_streaming_response(
+    resp: Response<Incoming>,
+    pool: Arc<UpstreamHttpPool>,
+    sender: SendRequest<ProxyBody>,
+) -> Response<ProxyBody> {
+    let (mut resp_parts, resp_body) = resp.into_parts();
+    strip_hop_by_hop_headers(&mut resp_parts.headers);
+    if resp_body.is_end_stream() {
+        pool.checkin(sender);
+        Response::from_parts(resp_parts, resp_body.boxed())
+    } else {
+        Response::from_parts(
+            resp_parts,
+            PooledResponseBody::new(resp_body, pool, sender).boxed(),
+        )
+    }
+}
 
 /// Shared byte budget bounding total memory held across all concurrent HTTP retry-body buffers.
 #[derive(Debug)]
@@ -114,6 +349,7 @@ pub async fn handle_request(
     metrics: Arc<Metrics>,
     ticket_store: Option<Arc<WsTicketStore>>,
     hold_cache: Option<Arc<HoldCacheStore>>,
+    http_pool: Arc<UpstreamHttpPool>,
     retry_body_budget: Arc<RetryBodyBudget>,
     handover_buffer_budget: Arc<GlobalHandoverBufferBudget>,
     shutdown: watch::Receiver<bool>,
@@ -155,10 +391,11 @@ pub async fn handle_request(
     Ok(proxy_http_streaming(
         req,
         peer_addr,
-        &config,
-        &metrics,
+        config,
+        metrics,
         ticket_store,
         hold_cache,
+        http_pool,
         &retry_body_budget,
         shutdown,
     )
@@ -180,29 +417,27 @@ pub(crate) async fn handle_readyz(
         return text_response(StatusCode::OK, "ready\n".to_string());
     };
 
-    let addr = config.upstream.socket_addr_string();
+    let deadline = Instant::now() + Duration::from_secs(2);
     let probe = tokio::time::timeout(Duration::from_secs(2), async {
-        let stream = TcpStream::connect(&addr).await.map_err(|e| e.to_string())?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        // Always probe upstream on a fresh connection so stale idle keep-alive sockets never
+        // trigger false 503 readiness flaps against a healthy upstream.
+        let mut sender = connect_http_upstream_fresh(config, deadline, shutdown.clone()).await?;
         let probe_req = Request::builder()
             .method(Method::GET)
             .uri(ready_path.as_str())
             .header(HOST, config.upstream.authority.as_str())
-            .body(Full::new(Bytes::new()))
+            .header(http::header::CONNECTION, "close")
+            .body(empty_proxy_body())
             .map_err(|e| e.to_string())?;
         let resp = sender
             .send_request(probe_req)
             .await
             .map_err(|e| e.to_string())?;
-        if resp.status().is_success() {
+        let status = resp.status();
+        if status.is_success() {
             Ok(())
         } else {
-            Err(format!("upstream returned {}", resp.status()))
+            Err(format!("upstream returned {status}"))
         }
     })
     .await;
@@ -220,10 +455,11 @@ pub(crate) async fn handle_readyz(
 async fn proxy_http_streaming(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
-    config: &RuntimeConfig,
-    metrics: &Metrics,
+    config: Arc<RuntimeConfig>,
+    metrics: Arc<Metrics>,
     ticket_store: Option<Arc<WsTicketStore>>,
     hold_cache: Option<Arc<HoldCacheStore>>,
+    http_pool: Arc<UpstreamHttpPool>,
     retry_body_budget: &Arc<RetryBodyBudget>,
     shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
@@ -243,20 +479,25 @@ async fn proxy_http_streaming(
 
     // Opt-in hold-window fallback cache for configured read-only metadata/probe paths and their
     // CORS OPTIONS preflights. Proxies live requests when upstream is reachable and refreshes the
-    // cached 200 OK (or 200/204 for OPTIONS) response. During an upstream handover gap, serves the
-    // fresh cached response after `fallback_after` so short-budget client probes and preflights do
-    // not time out.
+    // cached 200 OK (or 200/204 for OPTIONS) response. Requests with a body, Authorization/Cookie
+    // (for GET/HEAD), or query string bypass the hold cache so they never hang or leak data.
     if matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
         && parts.uri.query().is_none()
-        && (parts.method != Method::OPTIONS
-            || should_buffer_idempotent_body(&parts.headers, &body, 0))
+        && is_empty_request_body(&parts.headers, &body)
         && let (Some(hc_cfg), Some(hc_store)) = (&config.hold_cache, hold_cache.as_ref())
         && hc_cfg.matches_path(parts.uri.path())
         && let Some(cache_key) =
             HoldCacheKey::for_request(&parts.method, parts.uri.path(), &parts.headers)
     {
         return proxy_hold_cached_http(
-            parts, cache_key, config, hc_cfg, hc_store, metrics, shutdown,
+            parts,
+            cache_key,
+            Arc::clone(&config),
+            hc_cfg.clone(),
+            Arc::clone(hc_store),
+            Arc::clone(&metrics),
+            http_pool,
+            shutdown,
         )
         .await;
     }
@@ -274,10 +515,10 @@ async fn proxy_http_streaming(
         return proxy_ws_ticket_mint_http(
             parts,
             body,
-            config,
+            &config,
             mint_cfg,
             store,
-            metrics,
+            &metrics,
             retry_body_budget,
             shutdown,
         )
@@ -292,15 +533,26 @@ async fn proxy_http_streaming(
     if is_idempotent_method(&parts.method)
         && should_buffer_idempotent_body(&parts.headers, &body, config.max_http_retry_body_bytes)
     {
-        return proxy_idempotent_http(parts, body, config, metrics, retry_body_budget, shutdown)
-            .await;
+        return proxy_idempotent_http(
+            parts,
+            body,
+            &config,
+            &metrics,
+            &http_pool,
+            retry_body_budget,
+            shutdown,
+        )
+        .await;
     }
 
-    // For non-idempotent methods (POST/PUT/PATCH/DELETE) or oversized idempotent bodies, retrying
-    // TCP connect + HTTP/1 client handshake before any request bytes are transmitted is always
-    // safe; once bytes are written we do not blindly replay the request.
+    // For non-idempotent methods (POST/PUT/PATCH/DELETE) or oversized/streamed idempotent bodies,
+    // always open a fresh upstream connection instead of checking out a pooled socket so a stale
+    // keep-alive connection cannot cause an unrecoverable 502. Retrying TCP connect + HTTP/1
+    // handshake before any request bytes are transmitted is always safe; once bytes are written
+    // we do not blindly replay the request.
     let redacted_uri = redact_uri(&parts.uri);
-    let mut sender = match connect_http_upstream(config, shutdown).await {
+    let deadline = Instant::now() + config.reconnect_timeout;
+    let mut sender = match connect_http_upstream_fresh(&config, deadline, shutdown.clone()).await {
         Ok(sender) => sender,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -312,7 +564,7 @@ async fn proxy_http_streaming(
         }
     };
 
-    let upstream_req = Request::from_parts(parts, body);
+    let upstream_req = Request::from_parts(parts, body.boxed());
     match sender.send_request(upstream_req).await {
         Ok(resp) => {
             let (mut resp_parts, resp_body) = resp.into_parts();
@@ -528,7 +780,7 @@ async fn proxy_ws_ticket_mint_http(
         MintCredential::from_http_request(&parts.uri, &parts.headers, body_bytes.clone());
 
     let deadline = Instant::now() + config.reconnect_timeout;
-    let mut sender = match connect_http_upstream_buffered(config, deadline, shutdown).await {
+    let mut sender = match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
         Ok(sender) => sender,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -553,7 +805,7 @@ async fn proxy_ws_ticket_mint_http(
             HeaderValue::from_static("identity"),
         );
     }
-    let upstream_req = match req_builder.body(Full::new(body_bytes)) {
+    let upstream_req = match req_builder.body(bytes_proxy_body(body_bytes)) {
         Ok(req) => req,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -565,11 +817,29 @@ async fn proxy_ws_ticket_mint_http(
         }
     };
 
-    let resp = match sender.send_request(upstream_req).await {
-        Ok(resp) => resp,
-        Err(err) => {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+        warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream ws-ticket mint request timed out");
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream unavailable\n".to_string(),
+        );
+    }
+
+    let resp = match tokio::time::timeout(remaining, sender.send_request(upstream_req)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream request error\n".to_string(),
+            );
+        }
+        Err(_) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request timed out");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
@@ -598,40 +868,39 @@ async fn proxy_ws_ticket_mint_http(
         return Response::from_parts(resp_parts, resp_body.boxed());
     }
 
-    match collect_body_bounded_with_timeout(
-        resp_body,
-        mint_cfg.max_response_bytes,
+    match tokio::time::timeout(
         config.http_body_read_timeout,
+        collect_body_or_stream(resp_body, mint_cfg.max_response_bytes),
     )
     .await
     {
-        Ok(resp_bytes) => {
+        Ok(Ok(BodyOrStream::Complete(resp_bytes))) => {
             if let Some(ticket) =
                 extract_ticket_from_json(&resp_bytes, &mint_cfg.response_field_path)
             {
                 store.insert(ticket, cred);
                 debug!(uri = %redacted_uri, "associated minted ws ticket with caller credential");
             }
-            resp_parts.headers.remove(http::header::TRANSFER_ENCODING);
+            resp_parts.headers.remove(TRANSFER_ENCODING);
             resp_parts
                 .headers
                 .insert(CONTENT_LENGTH, HeaderValue::from(resp_bytes.len()));
-            Response::from_parts(
-                resp_parts,
-                Full::new(resp_bytes)
-                    .map_err(|never| match never {})
-                    .boxed(),
-            )
+            Response::from_parts(resp_parts, bytes_proxy_body(resp_bytes))
         }
-        Err(BodyCollectError::TooLarge | BodyCollectError::BudgetExceeded) => {
-            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(uri = %redacted_uri, "upstream ws-ticket mint response exceeded inspection cap");
-            text_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream response too large\n".to_string(),
-            )
+        Ok(Ok(BodyOrStream::Overflow {
+            prefix,
+            first_overflow,
+            rest,
+        })) => {
+            debug!(
+                uri = %redacted_uri,
+                max_bytes = mint_cfg.max_response_bytes,
+                "upstream ws-ticket mint response exceeded inspection cap; streaming through"
+            );
+            let stream = PrefixThenBody::new(prefix, first_overflow, rest);
+            Response::from_parts(resp_parts, stream.boxed())
         }
-        Err(BodyCollectError::TimedOut) => {
+        Err(_) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(uri = %redacted_uri, "timed out reading upstream ws-ticket mint response");
             text_response(
@@ -639,7 +908,7 @@ async fn proxy_ws_ticket_mint_http(
                 "upstream response timed out\n".to_string(),
             )
         }
-        Err(BodyCollectError::Read(err)) => {
+        Ok(Err(err)) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
             warn!(error = %err, uri = %redacted_uri, "failed reading upstream ws-ticket mint response");
             text_response(
@@ -652,6 +921,20 @@ async fn proxy_ws_ticket_mint_http(
 
 fn is_idempotent_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn is_empty_request_body(headers: &http::HeaderMap, body: &Incoming) -> bool {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        return false;
+    }
+    if let Some(cl) = headers.get(CONTENT_LENGTH) {
+        return cl
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|n| n == 0);
+    }
+    body.is_end_stream()
 }
 
 fn should_buffer_idempotent_body(
@@ -668,6 +951,44 @@ fn should_buffer_idempotent_body(
         return false;
     }
     body.size_hint().lower() <= max_bytes as u64
+}
+
+enum BodyOrStream<B> {
+    Complete(Bytes),
+    Overflow {
+        prefix: Bytes,
+        first_overflow: Option<Bytes>,
+        rest: B,
+    },
+}
+
+async fn collect_body_or_stream<B>(mut body: B, max_bytes: usize) -> Result<BodyOrStream<B>, String>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    if body.size_hint().lower() > max_bytes as u64 {
+        return Ok(BodyOrStream::Overflow {
+            prefix: Bytes::new(),
+            first_overflow: None,
+            rest: body,
+        });
+    }
+    let mut out = BytesMut::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| err.to_string())?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max_bytes {
+                return Ok(BodyOrStream::Overflow {
+                    prefix: out.freeze(),
+                    first_overflow: Some(data),
+                    rest: body,
+                });
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(BodyOrStream::Complete(out.freeze()))
 }
 
 #[derive(Debug)]
@@ -756,31 +1077,49 @@ where
     }
 }
 
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+enum LiveHoldOutcome {
+    Response {
+        response: Response<ProxyBody>,
+        cached: Option<CachedResponse>,
+    },
+    ConnectFailed(String),
+    UpstreamFailed(String),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn proxy_hold_cached_http(
+async fn fetch_hold_cached_live(
     parts: http::request::Parts,
     cache_key: HoldCacheKey,
     config: &RuntimeConfig,
     hc_cfg: &HoldCacheConfig,
     hc_store: &HoldCacheStore,
-    metrics: &Metrics,
+    http_pool: &Arc<UpstreamHttpPool>,
+    connected: Option<&AtomicBool>,
+    deadline: Instant,
     mut shutdown: watch::Receiver<bool>,
-) -> Response<ProxyBody> {
+) -> LiveHoldOutcome {
     let redacted_uri = redact_uri(&parts.uri);
-    let cached = hc_store.get_fresh(&cache_key, hc_cfg.max_age);
-    let attempt_timeout = if cached.is_some() {
-        hc_cfg.fallback_after.min(config.reconnect_timeout)
-    } else {
-        config.reconnect_timeout
-    };
-    let deadline = Instant::now() + attempt_timeout;
     let mut delay = config.reconnect_initial;
+    let max_delay = config.reconnect_max.max(config.reconnect_initial);
     let mut last_err = String::from("upstream unavailable");
+    let mut saw_connect_success = false;
+    let mut force_fresh = false;
 
     loop {
         if *shutdown.borrow() {
-            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            return text_response(StatusCode::BAD_GATEWAY, "relay shutting down\n".to_string());
+            return LiveHoldOutcome::UpstreamFailed("relay shutting down".to_string());
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -788,21 +1127,34 @@ async fn proxy_hold_cached_http(
             break;
         }
 
-        let mut sender =
-            match connect_http_upstream_buffered(config, deadline, shutdown.clone()).await {
-                Ok(sender) => sender,
+        let (mut sender, reused) = if force_fresh {
+            match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
+                Ok(sender) => (sender, false),
                 Err(err) => {
                     if *shutdown.borrow() {
-                        metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                        return text_response(
-                            StatusCode::BAD_GATEWAY,
-                            "relay shutting down\n".to_string(),
-                        );
+                        return LiveHoldOutcome::UpstreamFailed("relay shutting down".to_string());
                     }
                     last_err = err;
                     break;
                 }
-            };
+            }
+        } else {
+            match connect_http_upstream_pooled(config, http_pool, deadline, shutdown.clone()).await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if *shutdown.borrow() {
+                        return LiveHoldOutcome::UpstreamFailed("relay shutting down".to_string());
+                    }
+                    last_err = err;
+                    break;
+                }
+            }
+        };
+        saw_connect_success = true;
+        if let Some(flag) = connected {
+            flag.store(true, Ordering::Release);
+        }
 
         let mut req_builder = Request::builder()
             .method(parts.method.clone())
@@ -819,15 +1171,17 @@ async fn proxy_hold_cached_http(
                 );
             }
         }
-        let upstream_req = match req_builder.body(Full::new(Bytes::new())) {
+        let upstream_req = match req_builder.body(empty_proxy_body()) {
             Ok(req) => req,
             Err(err) => {
-                metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
                 warn!(error = %err, uri = %redacted_uri, "failed to build upstream hold-cache request");
-                return text_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "request build error\n".to_string(),
-                );
+                return LiveHoldOutcome::Response {
+                    response: text_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "request build error\n".to_string(),
+                    ),
+                    cached: None,
+                };
             }
         };
 
@@ -836,7 +1190,12 @@ async fn proxy_hold_cached_http(
             break;
         }
 
-        let send_res = tokio::time::timeout(remaining, sender.send_request(upstream_req)).await;
+        let send_timeout = if reused {
+            pooled_header_wait_timeout(remaining)
+        } else {
+            remaining
+        };
+        let send_res = tokio::time::timeout(send_timeout, sender.send_request(upstream_req)).await;
         match send_res {
             Ok(Ok(resp)) => {
                 let (mut resp_parts, resp_body) = resp.into_parts();
@@ -849,19 +1208,24 @@ async fn proxy_hold_cached_http(
                 );
                 if matches!(parts.method, Method::GET | Method::OPTIONS) && cacheable {
                     if resp_parts.status == StatusCode::NO_CONTENT {
+                        finish_buffered_sender(http_pool, sender);
                         let mut cached_headers = filter_options_cache_headers(&resp_parts.headers);
                         HoldCacheStore::normalize_content_length(
                             &mut cached_headers,
                             StatusCode::NO_CONTENT,
                             0,
                         );
+                        let cached_entry = CachedResponse {
+                            status: resp_parts.status,
+                            headers: cached_headers.clone(),
+                            body: Bytes::new(),
+                            cached_at: std::time::Instant::now(),
+                        };
                         hc_store.insert(cache_key, resp_parts.status, cached_headers, Bytes::new());
-                        return Response::from_parts(
-                            resp_parts,
-                            Full::new(Bytes::new())
-                                .map_err(|never| match never {})
-                                .boxed(),
-                        );
+                        return LiveHoldOutcome::Response {
+                            response: Response::from_parts(resp_parts, empty_proxy_body()),
+                            cached: Some(cached_entry),
+                        };
                     }
 
                     let exceeds_cl = resp_parts
@@ -871,32 +1235,29 @@ async fn proxy_hold_cached_http(
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .is_some_and(|cl| cl > hc_cfg.max_response_bytes as u64);
                     if exceeds_cl {
-                        return Response::from_parts(resp_parts, resp_body.boxed());
+                        return LiveHoldOutcome::Response {
+                            response: wrap_streaming_response(
+                                Response::from_parts(resp_parts, resp_body),
+                                Arc::clone(http_pool),
+                                sender,
+                            ),
+                            cached: None,
+                        };
                     }
 
-                    let body_res = if cached.is_some() {
-                        let body_remaining = deadline.saturating_duration_since(Instant::now());
-                        if body_remaining.is_zero() {
-                            last_err =
-                                "timed out before reading upstream response body".to_string();
-                            break;
-                        }
-                        tokio::time::timeout(
-                            body_remaining,
-                            collect_body_bounded(resp_body, hc_cfg.max_response_bytes),
-                        )
-                        .await
-                    } else {
-                        Ok(collect_body_bounded_with_timeout(
-                            resp_body,
-                            hc_cfg.max_response_bytes,
-                            config.http_body_read_timeout,
-                        )
-                        .await)
-                    };
-
-                    match body_res {
-                        Ok(Ok(resp_bytes)) => {
+                    let body_timeout = config.http_body_read_timeout.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    );
+                    match tokio::time::timeout(
+                        body_timeout,
+                        collect_body_or_stream(resp_body, hc_cfg.max_response_bytes),
+                    )
+                    .await
+                    {
+                        Ok(Ok(BodyOrStream::Complete(resp_bytes))) => {
+                            finish_buffered_sender(http_pool, sender);
                             HoldCacheStore::normalize_content_length(
                                 &mut resp_parts.headers,
                                 resp_parts.status,
@@ -914,46 +1275,89 @@ async fn proxy_hold_cached_http(
                             } else {
                                 resp_parts.headers.clone()
                             };
+                            let cached_entry = CachedResponse {
+                                status: resp_parts.status,
+                                headers: cached_headers.clone(),
+                                body: resp_bytes.clone(),
+                                cached_at: std::time::Instant::now(),
+                            };
                             hc_store.insert(
                                 cache_key,
                                 resp_parts.status,
                                 cached_headers,
                                 resp_bytes.clone(),
                             );
-                            return Response::from_parts(
-                                resp_parts,
-                                Full::new(resp_bytes)
-                                    .map_err(|never| match never {})
-                                    .boxed(),
+                            return LiveHoldOutcome::Response {
+                                response: Response::from_parts(
+                                    resp_parts,
+                                    bytes_proxy_body(resp_bytes),
+                                ),
+                                cached: Some(cached_entry),
+                            };
+                        }
+                        Ok(Ok(BodyOrStream::Overflow {
+                            prefix,
+                            first_overflow,
+                            rest,
+                        })) => {
+                            debug!(
+                                uri = %redacted_uri,
+                                max_bytes = hc_cfg.max_response_bytes,
+                                "upstream hold-cache response exceeded size cap; streaming through"
                             );
-                        }
-                        Ok(Err(BodyCollectError::TooLarge | BodyCollectError::BudgetExceeded)) => {
-                            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                            warn!(uri = %redacted_uri, "upstream hold-cache response exceeded size cap");
-                            return text_response(
-                                StatusCode::BAD_GATEWAY,
-                                "upstream response too large\n".to_string(),
-                            );
-                        }
-                        Ok(Err(BodyCollectError::TimedOut)) => {
-                            last_err = "timed out reading upstream response body".to_string();
-                        }
-                        Ok(Err(BodyCollectError::Read(err))) => {
-                            last_err = format!("failed reading upstream response body: {err}");
+                            let stream = PrefixThenBody::new(prefix, first_overflow, rest);
+                            let pooled =
+                                PooledResponseBody::new(stream, Arc::clone(http_pool), sender);
+                            return LiveHoldOutcome::Response {
+                                response: Response::from_parts(resp_parts, pooled.boxed()),
+                                cached: None,
+                            };
                         }
                         Err(_) => {
+                            if let Some(flag) = connected {
+                                flag.store(false, Ordering::Release);
+                            }
                             last_err = "timed out reading upstream response body".to_string();
-                            break;
+                            force_fresh = true;
+                        }
+                        Ok(Err(err)) => {
+                            if let Some(flag) = connected {
+                                flag.store(false, Ordering::Release);
+                            }
+                            last_err = format!("failed reading upstream response body: {err}");
                         }
                     }
                 } else {
-                    return Response::from_parts(resp_parts, resp_body.boxed());
+                    return LiveHoldOutcome::Response {
+                        response: wrap_streaming_response(
+                            Response::from_parts(resp_parts, resp_body),
+                            Arc::clone(http_pool),
+                            sender,
+                        ),
+                        cached: None,
+                    };
                 }
             }
             Ok(Err(err)) => {
+                if let Some(flag) = connected {
+                    flag.store(false, Ordering::Release);
+                }
                 last_err = err.to_string();
+                if reused {
+                    force_fresh = true;
+                    continue;
+                }
             }
             Err(_) => {
+                if let Some(flag) = connected {
+                    flag.store(false, Ordering::Release);
+                }
+                if reused {
+                    last_err =
+                        "pooled upstream connection timed out waiting for headers".to_string();
+                    force_fresh = true;
+                    continue;
+                }
                 last_err = "upstream request timed out during hold window".to_string();
                 break;
             }
@@ -966,62 +1370,301 @@ async fn proxy_hold_cached_http(
         let sleep_for = delay.min(deadline - now);
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    return text_response(
-                        StatusCode::BAD_GATEWAY,
-                        "relay shutting down\n".to_string(),
-                    );
-                }
+            _ = wait_for_shutdown(&mut shutdown) => {
+                return LiveHoldOutcome::UpstreamFailed("relay shutting down".to_string());
             }
         }
-        delay = (delay * 2).min(config.reconnect_max);
+        delay = (delay * 2).min(max_delay);
     }
+
+    if saw_connect_success {
+        LiveHoldOutcome::UpstreamFailed(last_err)
+    } else {
+        LiveHoldOutcome::ConnectFailed(last_err)
+    }
+}
+
+fn build_hold_live_response(method: &Method, entry: CachedResponse) -> Response<ProxyBody> {
+    let mut resp_builder = Response::builder().status(entry.status);
+    if let Some(headers) = resp_builder.headers_mut() {
+        *headers = entry.headers;
+    }
+    let resp_bytes = if *method == Method::HEAD || entry.status == StatusCode::NO_CONTENT {
+        Bytes::new()
+    } else {
+        entry.body
+    };
+    resp_builder
+        .body(bytes_proxy_body(resp_bytes))
+        .expect("coalesced hold response")
+}
+
+fn build_hold_stale_response(method: &Method, entry: CachedResponse) -> Response<ProxyBody> {
+    let mut resp_builder = Response::builder().status(entry.status);
+    if let Some(headers) = resp_builder.headers_mut() {
+        *headers = entry.headers;
+        headers.insert(
+            HeaderName::from_static("x-ws-relay-cache"),
+            HeaderValue::from_static("hold-stale"),
+        );
+    }
+    let resp_bytes = if *method == Method::HEAD || entry.status == StatusCode::NO_CONTENT {
+        Bytes::new()
+    } else {
+        entry.body
+    };
+    resp_builder
+        .body(bytes_proxy_body(resp_bytes))
+        .expect("cached hold response")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_hold_cached_http(
+    parts: http::request::Parts,
+    cache_key: HoldCacheKey,
+    config: Arc<RuntimeConfig>,
+    hc_cfg: HoldCacheConfig,
+    hc_store: Arc<HoldCacheStore>,
+    metrics: Arc<Metrics>,
+    http_pool: Arc<UpstreamHttpPool>,
+    shutdown: watch::Receiver<bool>,
+) -> Response<ProxyBody> {
+    let redacted_uri = redact_uri(&parts.uri);
+    let method = parts.method.clone();
+    let cached = hc_store.get_fresh(&cache_key, hc_cfg.max_age);
+    let full_deadline = Instant::now() + config.reconnect_timeout;
 
     if let Some(entry) = cached {
-        metrics
-            .hold_cache_hits_total
-            .fetch_add(1, Ordering::Relaxed);
-        if parts.method == Method::OPTIONS {
-            metrics
-                .hold_cache_options_hits_total
-                .fetch_add(1, Ordering::Relaxed);
+        let fallback_after = hc_cfg.fallback_after.min(config.reconnect_timeout);
+
+        match hc_store.begin_or_join_refresh(&cache_key) {
+            RefreshRole::Leader(refresh_guard) => {
+                let (tx, rx) = oneshot::channel();
+                let connected = Arc::new(AtomicBool::new(false));
+                let bg_connected = Arc::clone(&connected);
+                let bg_config = Arc::clone(&config);
+                let bg_hc_cfg = hc_cfg.clone();
+                let bg_hc_store = Arc::clone(&hc_store);
+                let bg_pool = Arc::clone(&http_pool);
+                let bg_shutdown = shutdown.clone();
+                let bg_cache_key = cache_key.clone();
+                let bg_uri = redacted_uri.clone();
+                let task = tokio::spawn(async move {
+                    let outcome = fetch_hold_cached_live(
+                        parts,
+                        bg_cache_key,
+                        &bg_config,
+                        &bg_hc_cfg,
+                        &bg_hc_store,
+                        &bg_pool,
+                        Some(&bg_connected),
+                        full_deadline,
+                        bg_shutdown,
+                    )
+                    .await;
+                    let shared_outcome = match &outcome {
+                        LiveHoldOutcome::Response {
+                            cached: Some(fresh),
+                            ..
+                        } => RefreshOutcome::Cached(fresh.clone()),
+                        LiveHoldOutcome::Response { cached: None, .. } => RefreshOutcome::NotCached,
+                        LiveHoldOutcome::ConnectFailed(_) | LiveHoldOutcome::UpstreamFailed(_) => {
+                            RefreshOutcome::Failed
+                        }
+                    };
+                    refresh_guard.finish(shared_outcome);
+                    if tx.send(outcome).is_err() {
+                        debug!(uri = %bg_uri, "background hold-cache refresh completed after stale fallback");
+                    }
+                });
+                let abort_handle = task.abort_handle();
+
+                match tokio::time::timeout(fallback_after, rx).await {
+                    Ok(Ok(LiveHoldOutcome::Response { response, .. })) => return response,
+                    Ok(Ok(LiveHoldOutcome::ConnectFailed(err)))
+                    | Ok(Ok(LiveHoldOutcome::UpstreamFailed(err))) => {
+                        metrics
+                            .hold_cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if method == Method::OPTIONS {
+                            metrics
+                                .hold_cache_options_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        debug!(
+                            method = %method,
+                            uri = %redacted_uri,
+                            error = %err,
+                            "serving cached response during upstream handover gap"
+                        );
+                        return build_hold_stale_response(&method, entry);
+                    }
+                    Ok(Err(_)) => {
+                        metrics
+                            .hold_cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if method == Method::OPTIONS {
+                            metrics
+                                .hold_cache_options_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        return build_hold_stale_response(&method, entry);
+                    }
+                    Err(_) => {
+                        metrics
+                            .hold_cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if method == Method::OPTIONS {
+                            metrics
+                                .hold_cache_options_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if connected.load(Ordering::Acquire) {
+                            // Upstream connected and has not failed yet (just slower than fallback_after):
+                            // serve the cached response now while the spawned live request finishes and
+                            // refreshes the cache.
+                            metrics
+                                .hold_cache_slow_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            debug!(
+                                method = %method,
+                                uri = %redacted_uri,
+                                fallback_ms = fallback_after.as_millis() as u64,
+                                "upstream slower than fallback_after; serving stale entry while background refresh completes"
+                            );
+                        } else {
+                            // Upstream is unreachable (outage): abort the retry task immediately so the
+                            // refresh guard is released for the next request when the new pod comes up.
+                            abort_handle.abort();
+                            debug!(
+                                method = %method,
+                                uri = %redacted_uri,
+                                fallback_ms = fallback_after.as_millis() as u64,
+                                "upstream unreachable within fallback_after; serving stale entry"
+                            );
+                        }
+                        return build_hold_stale_response(&method, entry);
+                    }
+                }
+            }
+            RefreshRole::Follower(mut watch_rx) => {
+                // Coalesce onto the in-flight refresh up to `fallback_after` instead of returning
+                // stale data immediately while a healthy upstream is still answering within budget.
+                let fallback_deadline = Instant::now() + fallback_after;
+                let wait_res = tokio::time::timeout(fallback_after, async {
+                    loop {
+                        if let Some(outcome) = watch_rx.borrow().clone() {
+                            return Ok(outcome);
+                        }
+                        if watch_rx.changed().await.is_err() {
+                            return Err(());
+                        }
+                    }
+                })
+                .await;
+
+                match wait_res {
+                    Ok(Ok(RefreshOutcome::Cached(fresh))) => {
+                        return build_hold_live_response(&method, fresh);
+                    }
+                    Ok(Ok(RefreshOutcome::NotCached)) => {
+                        // Leader received a live non-cacheable response; fetch directly within the
+                        // remaining fallback budget rather than serving stale data.
+                        match fetch_hold_cached_live(
+                            parts,
+                            cache_key,
+                            &config,
+                            &hc_cfg,
+                            &hc_store,
+                            &http_pool,
+                            None,
+                            fallback_deadline,
+                            shutdown,
+                        )
+                        .await
+                        {
+                            LiveHoldOutcome::Response { response, .. } => return response,
+                            LiveHoldOutcome::ConnectFailed(_)
+                            | LiveHoldOutcome::UpstreamFailed(_) => {
+                                metrics
+                                    .hold_cache_hits_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if method == Method::OPTIONS {
+                                    metrics
+                                        .hold_cache_options_hits_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                return build_hold_stale_response(&method, entry);
+                            }
+                        }
+                    }
+                    Ok(Ok(RefreshOutcome::Failed)) | Ok(Err(_)) => {
+                        metrics
+                            .hold_cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if method == Method::OPTIONS {
+                            metrics
+                                .hold_cache_options_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        return build_hold_stale_response(&method, entry);
+                    }
+                    Err(_) => {
+                        metrics
+                            .hold_cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .hold_cache_slow_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if method == Method::OPTIONS {
+                            metrics
+                                .hold_cache_options_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        return build_hold_stale_response(&method, entry);
+                    }
+                }
+            }
+            RefreshRole::Saturated => {
+                metrics
+                    .hold_cache_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .hold_cache_slow_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if method == Method::OPTIONS {
+                    metrics
+                        .hold_cache_options_hits_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return build_hold_stale_response(&method, entry);
+            }
         }
-        debug!(
-            method = %parts.method,
-            uri = %redacted_uri,
-            error = %last_err,
-            "serving cached response during upstream handover gap"
-        );
-        let mut resp_builder = Response::builder().status(entry.status);
-        if let Some(headers) = resp_builder.headers_mut() {
-            *headers = entry.headers;
-            headers.insert(
-                HeaderName::from_static("x-ws-relay-cache"),
-                HeaderValue::from_static("hold-stale"),
-            );
-        }
-        let resp_bytes = if parts.method == Method::HEAD || entry.status == StatusCode::NO_CONTENT {
-            Bytes::new()
-        } else {
-            entry.body
-        };
-        return resp_builder
-            .body(
-                Full::new(resp_bytes)
-                    .map_err(|never| match never {})
-                    .boxed(),
-            )
-            .expect("cached hold response");
     }
 
-    metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-    warn!(error = %last_err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream hold-cache HTTP request failed");
-    text_response(
-        StatusCode::BAD_GATEWAY,
-        "upstream unavailable\n".to_string(),
+    match fetch_hold_cached_live(
+        parts,
+        cache_key,
+        &config,
+        &hc_cfg,
+        &hc_store,
+        &http_pool,
+        None,
+        full_deadline,
+        shutdown,
     )
+    .await
+    {
+        LiveHoldOutcome::Response { response, .. } => response,
+        LiveHoldOutcome::ConnectFailed(err) | LiveHoldOutcome::UpstreamFailed(err) => {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream hold-cache HTTP request failed");
+            text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream unavailable\n".to_string(),
+            )
+        }
+    }
 }
 
 async fn proxy_idempotent_http(
@@ -1029,6 +1672,7 @@ async fn proxy_idempotent_http(
     body: Incoming,
     config: &RuntimeConfig,
     metrics: &Metrics,
+    http_pool: &Arc<UpstreamHttpPool>,
     retry_body_budget: &Arc<RetryBodyBudget>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
@@ -1089,7 +1733,10 @@ async fn proxy_idempotent_http(
     };
 
     let deadline = Instant::now() + config.reconnect_timeout;
-    let mut delay = config.reconnect_initial;
+    let mut delay = config.http_retry_delay;
+    let max_delay = config.reconnect_max.max(config.http_retry_delay);
+    let mut send_attempts: usize = 0;
+    let mut force_fresh = false;
 
     loop {
         if *shutdown.borrow() {
@@ -1107,17 +1754,30 @@ async fn proxy_idempotent_http(
             );
         }
 
-        let mut sender = match connect_http_upstream_buffered(config, deadline, shutdown.clone())
-            .await
-        {
-            Ok(sender) => sender,
-            Err(err) => {
-                metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream unavailable\n".to_string(),
-                );
+        let (mut sender, reused) = if force_fresh {
+            match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
+                Ok(sender) => (sender, false),
+                Err(err) => {
+                    metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+                    return text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream unavailable\n".to_string(),
+                    );
+                }
+            }
+        } else {
+            match connect_http_upstream_pooled(config, http_pool, deadline, shutdown.clone()).await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+                    return text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream unavailable\n".to_string(),
+                    );
+                }
             }
         };
 
@@ -1128,7 +1788,7 @@ async fn proxy_idempotent_http(
         if let Some(headers) = req_builder.headers_mut() {
             *headers = parts.headers.clone();
         }
-        let upstream_req = match req_builder.body(Full::new(body_bytes.clone())) {
+        let upstream_req = match req_builder.body(bytes_proxy_body(body_bytes.clone())) {
             Ok(req) => req,
             Err(err) => {
                 metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -1140,17 +1800,43 @@ async fn proxy_idempotent_http(
             }
         };
 
-        match sender.send_request(upstream_req).await {
-            Ok(resp) => {
-                let (mut resp_parts, resp_body) = resp.into_parts();
-                strip_hop_by_hop_headers(&mut resp_parts.headers);
-                return Response::from_parts(resp_parts, resp_body.boxed());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP handover retry timed out");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream unavailable\n".to_string(),
+            );
+        }
+
+        let send_timeout = if reused {
+            pooled_header_wait_timeout(remaining)
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(send_timeout, sender.send_request(upstream_req)).await {
+            Ok(Ok(resp)) => {
+                return wrap_streaming_response(resp, Arc::clone(http_pool), sender);
             }
-            Err(err) => {
+            Ok(Err(err)) => {
+                // Retry immediately on a fresh connection when a pooled keep-alive socket was
+                // closed by upstream before reuse.
+                if reused {
+                    force_fresh = true;
+                    continue;
+                }
+                send_attempts += 1;
                 let now = Instant::now();
                 if now >= deadline {
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed after retries");
+                    warn!(
+                        error = %err,
+                        upstream = %config.upstream.authority,
+                        uri = %redacted_uri,
+                        attempts = send_attempts,
+                        "upstream HTTP request failed after retries"
+                    );
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream request error\n".to_string(),
@@ -1159,27 +1845,57 @@ async fn proxy_idempotent_http(
                 let sleep_for = delay.min(deadline - now);
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_for) => {}
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                            return text_response(
-                                StatusCode::BAD_GATEWAY,
-                                "relay shutting down\n".to_string(),
-                            );
-                        }
+                    _ = wait_for_shutdown(&mut shutdown) => {
+                        metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                        return text_response(
+                            StatusCode::BAD_GATEWAY,
+                            "relay shutting down\n".to_string(),
+                        );
                     }
                 }
-                delay = (delay * 2).min(config.reconnect_max);
+                delay = (delay * 2).min(max_delay);
+            }
+            Err(_) => {
+                // If a reused pooled connection went silent/blackholed, discard it and retry on a
+                // fresh connection within the remaining deadline.
+                if reused {
+                    force_fresh = true;
+                    continue;
+                }
+                metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    upstream = %config.upstream.authority,
+                    uri = %redacted_uri,
+                    attempts = send_attempts + 1,
+                    "upstream HTTP request timed out"
+                );
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream request error\n".to_string(),
+                );
             }
         }
     }
 }
 
-async fn connect_http_upstream_buffered(
+async fn connect_http_upstream_pooled(
+    config: &RuntimeConfig,
+    http_pool: &Arc<UpstreamHttpPool>,
+    deadline: Instant,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(SendRequest<ProxyBody>, bool), String> {
+    if let Some(sender) = http_pool.checkout() {
+        return Ok((sender, true));
+    }
+    let sender = connect_http_upstream_fresh(config, deadline, shutdown).await?;
+    Ok((sender, false))
+}
+
+async fn connect_http_upstream_fresh(
     config: &RuntimeConfig,
     deadline: Instant,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
+) -> Result<SendRequest<ProxyBody>, String> {
     let addr = config.upstream.socket_addr_string();
     let mut delay = config.reconnect_initial;
 
@@ -1225,70 +1941,8 @@ async fn connect_http_upstream_buffered(
         let sleep_for = delay.min(deadline - now);
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Err("relay shutting down".to_string());
-                }
-            }
-        }
-        delay = (delay * 2).min(config.reconnect_max);
-    }
-}
-
-async fn connect_http_upstream(
-    config: &RuntimeConfig,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<hyper::client::conn::http1::SendRequest<Incoming>, String> {
-    let addr = config.upstream.socket_addr_string();
-    let deadline = Instant::now() + config.reconnect_timeout;
-    let mut delay = config.reconnect_initial;
-
-    loop {
-        if *shutdown.borrow() {
-            return Err("relay shutting down".to_string());
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!("tcp connect to {addr} timed out"));
-        }
-        let last_err = match tokio::time::timeout(remaining, TcpStream::connect(&addr)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                let handshake_remaining = deadline.saturating_duration_since(Instant::now());
-                if handshake_remaining.is_zero() {
-                    return Err("http1 handshake timed out".to_string());
-                }
-                match tokio::time::timeout(
-                    handshake_remaining,
-                    hyper::client::conn::http1::handshake(TokioIo::new(stream)),
-                )
-                .await
-                {
-                    Ok(Ok((sender, conn))) => {
-                        tokio::spawn(async move {
-                            let _ = conn.await;
-                        });
-                        return Ok(sender);
-                    }
-                    Ok(Err(err)) => format!("http1 handshake failed: {err}"),
-                    Err(_) => return Err("http1 handshake timed out".to_string()),
-                }
-            }
-            Ok(Err(err)) => format!("tcp connect to {addr} failed: {err}"),
-            Err(_) => return Err(format!("tcp connect to {addr} timed out")),
-        };
-
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(last_err);
-        }
-        let sleep_for = delay.min(deadline - now);
-        tokio::select! {
-            _ = tokio::time::sleep(sleep_for) => {}
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Err("relay shutting down".to_string());
-                }
+            _ = wait_for_shutdown(&mut shutdown) => {
+                return Err("relay shutting down".to_string());
             }
         }
         delay = (delay * 2).min(config.reconnect_max);
@@ -1327,10 +1981,19 @@ fn is_hold_cacheable_response(
             return false;
         };
         for token in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
-            if token.eq_ignore_ascii_case("cookie")
-                || token.eq_ignore_ascii_case("authorization")
-                || token == "*"
-            {
+            if token.is_empty() {
+                continue;
+            }
+            let covered_by_key = token.eq_ignore_ascii_case("origin")
+                || token.eq_ignore_ascii_case("host")
+                || token.eq_ignore_ascii_case("x-forwarded-host")
+                || token.eq_ignore_ascii_case("x-forwarded-proto")
+                || token.eq_ignore_ascii_case("x-forwarded-port")
+                || token.eq_ignore_ascii_case("accept-encoding")
+                || (*method == Method::OPTIONS
+                    && (token.eq_ignore_ascii_case("access-control-request-method")
+                        || token.eq_ignore_ascii_case("access-control-request-headers")));
+            if !covered_by_key {
                 return false;
             }
         }
@@ -1354,6 +2017,25 @@ fn is_hold_cacheable_response(
         }
     }
     true
+}
+
+/// Joins all `X-Forwarded-For` header lines in order and appends `peer_addr`'s IP.
+pub(crate) fn format_forwarded_for(headers: &http::HeaderMap, peer_addr: SocketAddr) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    let peer = peer_addr.ip().to_string();
+    if parts.is_empty() {
+        peer
+    } else {
+        format!("{}, {peer}", parts.join(", "))
+    }
 }
 
 fn sanitize_request_headers(
@@ -1381,10 +2063,7 @@ fn sanitize_request_headers(
     }
 
     let xff_name = HeaderName::from_static("x-forwarded-for");
-    let new_xff = match headers.get(&xff_name).and_then(|v| v.to_str().ok()) {
-        Some(prev) if !prev.is_empty() => format!("{prev}, {}", peer_addr.ip()),
-        _ => peer_addr.ip().to_string(),
-    };
+    let new_xff = format_forwarded_for(headers, peer_addr);
     if let Ok(val) = HeaderValue::from_str(&new_xff) {
         headers.insert(xff_name, val);
     }
@@ -1728,8 +2407,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sanitize_joins_repeated_x_forwarded_for_lines() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("6.6.6.6"),
+        );
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+
+        sanitize_request_headers(
+            &mut headers,
+            "t3-hq0.t3-cluster.svc.cluster.local:3773",
+            test_peer(),
+        );
+
+        let vals: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vals, vec!["6.6.6.6, 203.0.113.9, 10.0.0.5"]);
+    }
+
+    #[test]
+    fn hold_cache_rejects_uncovered_vary_headers() {
+        let mut custom_vary = http::HeaderMap::new();
+        custom_vary.insert(http::header::VARY, HeaderValue::from_static("X-Tenant-Id"));
+        assert!(!is_hold_cacheable_response(
+            &Method::GET,
+            StatusCode::OK,
+            &custom_vary
+        ));
+        assert!(!is_hold_cacheable_response(
+            &Method::OPTIONS,
+            StatusCode::NO_CONTENT,
+            &custom_vary
+        ));
+
+        let mut host_vary = http::HeaderMap::new();
+        host_vary.insert(
+            http::header::VARY,
+            HeaderValue::from_static("Host, X-Forwarded-Host, Origin, Accept-Encoding"),
+        );
+        assert!(is_hold_cacheable_response(
+            &Method::GET,
+            StatusCode::OK,
+            &host_vary
+        ));
+    }
+
     #[tokio::test]
-    async fn connect_http_upstream_buffered_returns_on_expired_deadline() {
+    async fn connect_http_upstream_pooled_returns_on_expired_deadline() {
         use clap::Parser;
 
         let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1746,19 +2478,20 @@ mod tests {
             "500",
         ]);
         let cfg = RuntimeConfig::from_config(&cli).unwrap();
+        let pool = Arc::new(UpstreamHttpPool::default());
         let (_tx, rx) = watch::channel(false);
 
         let expired_deadline = Instant::now();
-        let res = connect_http_upstream_buffered(&cfg, expired_deadline, rx.clone()).await;
+        let res = connect_http_upstream_pooled(&cfg, &pool, expired_deadline, rx.clone()).await;
         assert!(res.is_err());
 
         let short_deadline = Instant::now() + Duration::from_millis(60);
         let start = Instant::now();
-        let res = connect_http_upstream_buffered(&cfg, short_deadline, rx).await;
+        let res = connect_http_upstream_pooled(&cfg, &pool, short_deadline, rx).await;
         assert!(res.is_err());
         assert!(
             start.elapsed() < Duration::from_millis(400),
-            "connect_http_upstream_buffered exceeded short deadline: {:?}",
+            "connect_http_upstream_pooled exceeded short deadline: {:?}",
             start.elapsed()
         );
     }

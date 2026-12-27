@@ -1722,6 +1722,7 @@ async fn start_ticket_auth_upstream(
                         break;
                     };
                     let event_tx = event_tx.clone();
+                    let mut conn_close_rx = ws_close_rx.clone();
                     let ws_close_rx = ws_close_rx.clone();
                     conn_tasks.spawn(async move {
                         let service = service_fn(move |req: Request<Incoming>| {
@@ -1852,14 +1853,22 @@ async fn start_ticket_auth_upstream(
                                 )
                             }
                         });
-                        let _ = http1::Builder::new()
+                        let conn = http1::Builder::new()
                             .serve_connection(TokioIo::new(stream), service)
-                            .with_upgrades()
-                            .await;
+                            .with_upgrades();
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = conn_close_rx.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
                     });
                 }
             }
         }
+        drop(listener);
         while conn_tasks.join_next().await.is_some() {}
     });
 

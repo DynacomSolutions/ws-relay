@@ -43,6 +43,7 @@ async fn spawn_http_backend_with_headers(
     let listener = TcpListener::bind(addr).await.expect("bind backend");
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -55,7 +56,7 @@ async fn spawn_http_backend_with_headers(
                         break;
                     };
                     let extra_headers = extra_headers.clone();
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let extra_headers = extra_headers.clone();
@@ -81,6 +82,8 @@ async fn spawn_http_backend_with_headers(
                 }
             }
         }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
     });
     (stop_tx, handle)
 }
@@ -106,10 +109,13 @@ async fn send_http_with_headers(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", addr.to_string());
+    let has_host = extra_headers
+        .iter()
+        .any(|(name, _)| *name == http::header::HOST);
+    let mut builder = Request::builder().method(method).uri(path);
+    if !has_host {
+        builder = builder.header("host", addr.to_string());
+    }
     for (name, val) in extra_headers {
         builder = builder.header(name, *val);
     }
@@ -489,6 +495,7 @@ async fn spawn_cors_backend(
     let listener = TcpListener::bind(addr).await.expect("bind cors backend");
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -501,7 +508,7 @@ async fn spawn_cors_backend(
                         break;
                     };
                     let extra_headers = extra_headers.clone();
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let extra_headers = extra_headers.clone();
@@ -553,6 +560,8 @@ async fn spawn_cors_backend(
                 }
             }
         }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
     });
     (stop_tx, handle)
 }
@@ -849,4 +858,1082 @@ async fn hold_cache_never_caches_options_with_private_hazards() {
         let _ = relay_stop.send(true);
         let _ = relay_task.await;
     }
+}
+
+#[tokio::test]
+async fn hold_cache_isolates_host_origin_and_bypasses_authorization() {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = reserve.local_addr().unwrap();
+    drop(reserve);
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-max-ms",
+        "50",
+        "--reconnect-timeout-ms",
+        "150",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--hold-cache-fallback-ms",
+        "100",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Upstream echoes Host, Origin, and Authorization into JSON body.
+    let listener = TcpListener::bind(back_addr).await.unwrap();
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((stream, _)) = accept_res else { break; };
+                    conns.spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let host = req
+                                .headers()
+                                .get("host")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let origin = req
+                                .headers()
+                                .get(ORIGIN)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let auth = req
+                                .headers()
+                                .get(http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let body = format!("{host}|{origin}|{auth}");
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/plain")
+                                    .header(ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    });
+
+    // Seed with evil.test + Authorization: Bearer alice (must NOT populate shared cache).
+    let (status, _, body) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "evil.test"),
+            (ORIGIN, "https://evil.test"),
+            (http::header::AUTHORIZATION, "Bearer alice"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"evil.test|https://evil.test|Bearer alice");
+
+    // Seed anonymous good.test entry.
+    let (status, _, body) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "good.test"),
+            (ORIGIN, "https://good.test"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"good.test|https://good.test|");
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+
+    // During outage, good.test gets its own cached entry.
+    let (status, headers, body) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "good.test"),
+            (ORIGIN, "https://good.test"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"good.test|https://good.test|");
+    assert_eq!(
+        headers.get("x-ws-relay-cache"),
+        Some(&HeaderValue::from_static("hold-stale"))
+    );
+
+    // evil.test was only sent with Authorization, so it must NOT be served from cache.
+    let (status, headers, _) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "evil.test"),
+            (ORIGIN, "https://evil.test"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(headers.get("x-ws-relay-cache").is_none());
+
+    // Anonymous request for other.test must NOT receive good.test's cached entry.
+    let (status, headers, _) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "other.test"),
+            (ORIGIN, "https://other.test"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(headers.get("x-ws-relay-cache").is_none());
+
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn hold_cache_streams_oversized_chunked_response_instead_of_502() {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--reconnect-timeout-ms",
+        "1000",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--hold-cache-max-response-bytes",
+        "1024",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Raw chunked response of 4096 bytes (> 1024 byte cap) with no Content-Length.
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        let chunk = "x".repeat(512);
+        let chunk_hex = format!("{:x}", chunk.len());
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((mut stream, _)) = accept_res else { break; };
+                    let chunk = chunk.clone();
+                    let chunk_hex = chunk_hex.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf).await;
+                        let mut raw = String::from(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        );
+                        for _ in 0..8 {
+                            raw.push_str(&format!("{chunk_hex}\r\n{chunk}\r\n"));
+                        }
+                        raw.push_str("0\r\n\r\n");
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let (status, _, body) = send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 4096);
+    assert!(body.iter().all(|&b| b == b'x'));
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn idempotent_get_and_cold_hold_cache_survive_one_second_accept_and_drop_handover() {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let started = Instant::now();
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((mut stream, _)) = accept_res else { break; };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        // Accept and drop for the first 1000ms (simulating draining pod handover),
+                        // then answer 200 OK from the new pod.
+                        if started.elapsed() >= Duration::from_millis(1000) {
+                            let body = b"new-pod";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--http-retry-attempts",
+        "2",
+        "--http-retry-delay-ms",
+        "50",
+        "--reconnect-max-ms",
+        "200",
+        "--reconnect-timeout-ms",
+        "4000",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Both a regular idempotent GET and a cold hold-cache GET must survive the 1s drop window.
+    let (r_get, r_hold) = tokio::join!(
+        send_http(front_addr, Method::GET, "/handover"),
+        send_http(front_addr, Method::GET, "/.well-known/t3/environment"),
+    );
+    assert_eq!(
+        r_get.0,
+        StatusCode::OK,
+        "regular GET must survive 1s handover"
+    );
+    assert_eq!(r_get.2.as_ref(), b"new-pod");
+    assert_eq!(
+        r_hold.0,
+        StatusCode::OK,
+        "cold hold-cache GET must survive 1s handover"
+    );
+    assert_eq!(r_hold.2.as_ref(), b"new-pod");
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn hold_cache_refreshes_in_background_when_upstream_slower_than_fallback() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_srv = Arc::clone(&count);
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((stream, _)) = accept_res else { break; };
+                    let count_srv = Arc::clone(&count_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: Request<Incoming>| {
+                            let n = count_srv.fetch_add(1, Ordering::Relaxed) + 1;
+                            async move {
+                                let body = if n == 1 {
+                                    "v1"
+                                } else {
+                                    tokio::time::sleep(Duration::from_millis(220)).await;
+                                    "v2"
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--hold-cache-fallback-ms",
+        "80",
+        "--hold-cache-max-age-secs",
+        "60",
+        "--reconnect-timeout-ms",
+        "3000",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Seed v1 quickly.
+    let (status, headers, body) =
+        send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"v1");
+    assert!(headers.get("x-ws-relay-cache").is_none());
+
+    // Request 2 hits slow upstream (220ms > 80ms fallback): gets stale v1 promptly while background
+    // refresh completes and stores v2.
+    let (status, headers, body) =
+        send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"v1");
+    assert_eq!(
+        headers.get("x-ws-relay-cache"),
+        Some(&HeaderValue::from_static("hold-stale"))
+    );
+
+    // Wait for background refresh to finish storing v2.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Request 3 hits slow upstream again, gets the REFRESHED v2 from hold cache.
+    let (status, headers, body) =
+        send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"v2");
+    assert_eq!(
+        headers.get("x-ws-relay-cache"),
+        Some(&HeaderValue::from_static("hold-stale"))
+    );
+
+    // Metrics report slow hits separately.
+    let (m_status, _, m_body) = send_http(front_addr, Method::GET, "/metrics").await;
+    assert_eq!(m_status, StatusCode::OK);
+    let metrics_text = String::from_utf8(m_body.to_vec()).unwrap();
+    assert!(
+        metrics_text.contains("ws_relay_hold_cache_slow_hits_total 2"),
+        "expected hold cache slow hits metric == 2, got:\n{metrics_text}"
+    );
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn hold_cache_get_with_body_bypasses_cache_and_succeeds() {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((stream, _)) = accept_res else { break; };
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/plain")
+                                    .body(Full::new(body))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--reconnect-timeout-ms",
+        "2000",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    let stream = TcpStream::connect(front_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/t3/environment")
+        .header("host", front_addr.to_string())
+        .body(Full::new(Bytes::from_static(b"hello")))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(2), sender.send_request(req))
+        .await
+        .expect("GET with body must not hang")
+        .expect("send request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"hello");
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn http_proxy_reuses_upstream_tcp_connections() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((stream, _)) = accept_res else { break; };
+                    accepted_srv.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|_req: Request<Incoming>| async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/plain")
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    for _ in 0..10 {
+        let (status, _, body) = send_http(front_addr, Method::GET, "/ping").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"ok");
+    }
+
+    assert_eq!(
+        accepted.load(Ordering::Relaxed),
+        1,
+        "expected 10 sequential HTTP requests to reuse 1 upstream TCP connection"
+    );
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+async fn read_one_raw_http_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+            let cl = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if buf.len() >= pos + 4 + cl {
+                return Some(head);
+            }
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn spawn_one_shot_upstream(silent_on_second: bool) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() { break; }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((mut stream, _)) = accept_res else { break; };
+                    tokio::spawn(async move {
+                        if read_one_raw_http_request(&mut stream).await.is_none() {
+                            return;
+                        }
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if stream.write_all(resp).await.is_err() {
+                            return;
+                        }
+                        if read_one_raw_http_request(&mut stream).await.is_some() && silent_on_second {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (addr, stop_tx)
+}
+
+#[tokio::test]
+async fn non_idempotent_post_uses_fresh_connection_not_stale_pooled_socket() {
+    let (back_addr, pod_stop) = spawn_one_shot_upstream(false).await;
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Seed the pool with an idempotent GET whose keep-alive socket dies on the next request.
+    let (status, _, body) = send_http(front_addr, Method::GET, "/seed").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"ok");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // POST must open a fresh connection and succeed instead of hitting the stale pooled socket.
+    let stream = TcpStream::connect(front_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/submit")
+        .header(http::header::HOST, front_addr.to_string())
+        .body(Full::new(Bytes::from_static(b"payload")))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(resp_body.as_ref(), b"ok");
+
+    let _ = pod_stop.send(true);
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn idempotent_get_recovers_from_silent_blackholed_pooled_connection() {
+    let (back_addr, pod_stop) = spawn_one_shot_upstream(true).await;
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--reconnect-timeout-ms",
+        "1200",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Seed the pool with a connection that goes silent on request #2.
+    let (status, _, _) = send_http(front_addr, Method::GET, "/first").await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Request #2 must time out the blackholed pooled socket within reconnect_timeout and retry on a
+    // fresh upstream connection, returning 200 OK instead of hanging.
+    let start = Instant::now();
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(3),
+        send_http(front_addr, Method::GET, "/second"),
+    )
+    .await
+    .expect("GET on silent pooled connection must not hang");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"ok");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "recovery took too long: {:?}",
+        start.elapsed()
+    );
+
+    let _ = pod_stop.send(true);
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn readyz_uses_fresh_connections_and_never_flaps_on_one_shot_upstream() {
+    let (back_addr, pod_stop) = spawn_one_shot_upstream(false).await;
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--upstream-ready-path",
+        "/ready",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    for i in 0..4 {
+        let (status, _, _) = send_http(front_addr, Method::GET, "/readyz").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "/readyz probe #{i} returned false 503 against healthy upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let _ = pod_stop.send(true);
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn hold_cache_concurrent_requests_to_healthy_upstream_do_not_serve_stale() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((stream, _)) = accept_res else { break; };
+                    let hits_srv = Arc::clone(&hits_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: Request<Incoming>| {
+                            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                if n > 0 {
+                                    // 100ms is well below the 400ms fallback_after threshold.
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from(format!("n={n}"))))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--hold-cache-fallback-ms",
+        "400",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    // Seed cache.
+    let (s0, _, b0) = send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(s0, StatusCode::OK);
+    assert_eq!(b0.as_ref(), b"n=0");
+
+    // 4 concurrent requests against a healthy 100ms upstream (< 400ms fallback) must all receive
+    // fresh live data (0 hold-stale, 0 slow_hits).
+    let f = || send_http(front_addr, Method::GET, "/.well-known/t3/environment");
+    let (r1, r2, r3, r4) = tokio::join!(f(), f(), f(), f());
+    for (idx, (status, headers, body)) in [r1, r2, r3, r4].into_iter().enumerate() {
+        assert_eq!(status, StatusCode::OK, "request #{idx} failed");
+        assert!(
+            headers.get("x-ws-relay-cache").is_none(),
+            "request #{idx} unexpectedly got hold-stale on healthy upstream"
+        );
+        assert_eq!(body.as_ref(), b"n=1", "request #{idx} got stale body");
+    }
+
+    let (_, _, m_body) = send_http(front_addr, Method::GET, "/metrics").await;
+    let metrics_text = String::from_utf8(m_body.to_vec()).unwrap();
+    assert!(
+        metrics_text.contains("ws_relay_hold_cache_slow_hits_total 0"),
+        "expected 0 slow hits for healthy concurrent requests, got:\n{metrics_text}"
+    );
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn hold_cache_options_isolates_tenants_by_host_and_get_isolates_forwarded_proto() {
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = reserve.local_addr().unwrap();
+    drop(reserve);
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--reconnect-initial-ms",
+        "20",
+        "--reconnect-max-ms",
+        "50",
+        "--reconnect-timeout-ms",
+        "150",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+        "--hold-cache-fallback-ms",
+        "100",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    let listener = TcpListener::bind(back_addr).await.unwrap();
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((stream, _)) = accept_res else { break; };
+                    conns.spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(|req: Request<Incoming>| async move {
+                            let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+                            let proto = req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("");
+                            let body = format!("host={host} proto={proto}");
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/plain")
+                                    .header(ACCESS_CONTROL_ALLOW_ORIGIN, "https://app.example")
+                                    .header(http::header::VARY, "Host, Origin")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    });
+
+    // Seed OPTIONS for tenant-a and GET with X-Forwarded-Proto: evil.
+    let (s_opt, _, _) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "tenant-a.example"),
+            (ORIGIN, "https://app.example"),
+            (ACCESS_CONTROL_REQUEST_METHOD, "GET"),
+        ],
+    )
+    .await;
+    assert_eq!(s_opt, StatusCode::OK);
+
+    let (s_get, _, b_get) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "app.example"),
+            (HeaderName::from_static("x-forwarded-proto"), "evil"),
+        ],
+    )
+    .await;
+    assert_eq!(s_get, StatusCode::OK);
+    assert_eq!(b_get.as_ref(), b"host=app.example proto=evil");
+
+    // Take upstream down.
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+
+    // M3: OPTIONS for tenant-b must NOT receive tenant-a's cached preflight.
+    let (s_b, h_b, _) = send_http_with_headers(
+        front_addr,
+        Method::OPTIONS,
+        "/.well-known/t3/environment",
+        &[
+            (http::header::HOST, "tenant-b.example"),
+            (ORIGIN, "https://app.example"),
+            (ACCESS_CONTROL_REQUEST_METHOD, "GET"),
+        ],
+    )
+    .await;
+    assert_eq!(s_b, StatusCode::BAD_GATEWAY);
+    assert!(h_b.get("x-ws-relay-cache").is_none());
+
+    // M4: GET without X-Forwarded-Proto: evil must NOT receive the poisoned response.
+    let (s_victim, h_victim, _) = send_http_with_headers(
+        front_addr,
+        Method::GET,
+        "/.well-known/t3/environment",
+        &[(http::header::HOST, "app.example")],
+    )
+    .await;
+    assert_eq!(s_victim, StatusCode::BAD_GATEWAY);
+    assert!(h_victim.get("x-ws-relay-cache").is_none());
+
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test]
+async fn cold_hold_cache_retries_after_body_read_timeout_within_reconnect_window() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_addr = back.local_addr().unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = Arc::clone(&attempts);
+    let (pod_stop, mut pod_rx) = watch::channel(false);
+    let pod_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pod_rx.changed() => {
+                    if *pod_rx.borrow() { break; }
+                }
+                accept_res = back.accept() => {
+                    let Ok((mut stream, _)) = accept_res else { break; };
+                    let attempts_clone = Arc::clone(&attempts_clone);
+                    let mut stop_rx = pod_rx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let attempt = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            // Send headers claiming a 10-byte body, then stall without sending
+                            // the body so the relay hits http_body_read_timeout.
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stop_rx.changed().await;
+                        } else {
+                            let body = b"recovered!";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let args = [
+        "ws-relay",
+        "--listen",
+        &front_addr.to_string(),
+        "--upstream",
+        &format!("http://{back_addr}"),
+        "--http-body-read-timeout-ms",
+        "180",
+        "--http-retry-delay-ms",
+        "50",
+        "--reconnect-max-ms",
+        "200",
+        "--reconnect-timeout-ms",
+        "1500",
+        "--hold-cache-path",
+        "/.well-known/t3/environment",
+    ];
+    let config = RuntimeConfig::from_config(&Config::parse_from(args)).unwrap();
+    let (relay_stop, relay_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(config, front, relay_rx));
+
+    let (status, _, body) = send_http(front_addr, Method::GET, "/.well-known/t3/environment").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"recovered!");
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected cold hold-cache request to retry after body timeout"
+    );
+
+    let _ = pod_stop.send(true);
+    let _ = pod_task.await;
+    let _ = relay_stop.send(true);
+    let _ = relay_task.await;
 }
