@@ -763,3 +763,274 @@ async fn f33_handover_reconnect_retries_transient_408_425_429() {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
 }
+
+/// H4: During handover, an RPC batch exceeding `--max-inflight-requests` must close downstream
+/// with 1008 instead of converting the tracking error to `false` and silently dropping/continuing.
+#[tokio::test]
+async fn h4_handover_inflight_limit_exceeded_batch_closes_with_1008() {
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{up_addr}"),
+        "--max-inflight-requests",
+        "1",
+        "--reconnect-initial-ms",
+        "150",
+        "--reconnect-max-ms",
+        "300",
+        "--reconnect-timeout-ms",
+        "5000",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let up_task = tokio::spawn(async move {
+        let (sock, _) = up_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "restart".into(),
+        })))
+        .await
+        .unwrap();
+        drop(ws);
+        // Drop listener so relay stays in handover while client sends the oversized batch.
+        drop(up_listener);
+    });
+
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    up_task.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Send a 2-request batch while max-inflight-requests=1 during handover.
+    let batch =
+        r#"[{"_tag":"Request","id":"r1","tag":"op.a"},{"_tag":"Request","id":"r2","tag":"op.b"}]"#;
+    client.send(Message::Text(batch.into())).await.unwrap();
+
+    let close = tokio::time::timeout(Duration::from_secs(3), client.next())
+        .await
+        .expect("expected 1008 close frame")
+        .expect("stream item")
+        .expect("ws message");
+    match close {
+        Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Policy),
+        other => panic!("expected Close(Policy / 1008), got: {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+/// M3: Both downstream-initiated and upstream-initiated closes must flush a clean WebSocket close
+/// acknowledgement so neither initiator observes `ResetWithoutClosingHandshake`.
+#[tokio::test]
+async fn m3_both_close_initiators_receive_clean_close_acknowledgement() {
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{up_addr}"),
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    // Part 1: Client initiates Close(Normal).
+    let up_part1 = tokio::spawn(async move {
+        let (sock, _) = up_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(msg, Message::Close(Some(ref cf)) if cf.code == CloseCode::Normal),
+            "upstream should receive forwarded Close(Normal), got: {msg:?}"
+        );
+        let _ = ws.flush().await;
+        up_listener
+    });
+
+    let (mut client1, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    client1
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "client bye".into(),
+        })))
+        .await
+        .unwrap();
+    let ack1 = tokio::time::timeout(Duration::from_secs(2), client1.next())
+        .await
+        .expect("client1 should receive close ack")
+        .expect("stream item")
+        .expect("client1 must not receive ResetWithoutClosingHandshake");
+    assert!(
+        matches!(ack1, Message::Close(_)),
+        "expected Close ack for client1, got: {ack1:?}"
+    );
+    let up_listener = up_part1.await.unwrap();
+
+    // Part 2: Upstream initiates deliberate Close(Normal).
+    let up_part2 = tokio::spawn(async move {
+        let (sock, _) = up_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "upstream bye".into(),
+        })))
+        .await
+        .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("upstream should receive close ack")
+            .expect("stream item")
+            .expect("upstream must not receive ResetWithoutClosingHandshake");
+        assert!(
+            matches!(ack, Message::Close(_)),
+            "expected Close ack for upstream, got: {ack:?}"
+        );
+    });
+
+    let (mut client2, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/ws"))
+        .await
+        .unwrap();
+    let forwarded = tokio::time::timeout(Duration::from_secs(2), client2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(forwarded, Message::Close(Some(ref cf)) if cf.code == CloseCode::Normal),
+        "client2 should receive forwarded Close(Normal), got: {forwarded:?}"
+    );
+    up_part2.await.unwrap();
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}
+
+/// M4: HTTP rejection bodies must survive split TCP reads, decode chunked transfer encoding cleanly,
+/// and preserve `429 Too Many Requests` when repeated initial 429s hit the reconnect deadline.
+#[tokio::test]
+async fn m4_ws_rejection_split_body_chunked_body_and_repeated_429() {
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--listen",
+        &relay_addr.to_string(),
+        "--upstream",
+        &format!("http://{up_addr}"),
+        "--reconnect-initial-ms",
+        "30",
+        "--reconnect-max-ms",
+        "60",
+        "--reconnect-timeout-ms",
+        "150",
+    ]))
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let relay_task = tokio::spawn(serve(cfg, relay_listener, shutdown_rx));
+
+    let up_task = tokio::spawn(async move {
+        // Request 1: Split TCP read (headers first, then body after 25ms).
+        {
+            let (mut sock, _) = up_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 18\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            sock.write_all(b"split-body-payload").await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+
+        // Request 2: Chunked Transfer-Encoding body.
+        {
+            let (mut sock, _) = up_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let _ = sock.shutdown().await;
+        }
+
+        // Request 3+: Repeated 429 Too Many Requests until reconnect_timeout expires.
+        while let Ok(Ok((mut sock, _))) =
+            tokio::time::timeout(Duration::from_millis(500), up_listener.accept()).await
+        {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    async fn ws_upgrade_raw(addr: std::net::SocketAddr) -> (u16, String) {
+        let err = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect_err("expected HTTP rejection");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp
+                    .into_body()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                (status, body)
+            }
+            other => panic!("expected Http rejection error, got: {other:?}"),
+        }
+    }
+
+    let (status1, body1) = ws_upgrade_raw(relay_addr).await;
+    assert_eq!(status1, 403);
+    assert_eq!(body1, "split-body-payload");
+
+    let (status2, body2) = ws_upgrade_raw(relay_addr).await;
+    assert_eq!(status2, 403);
+    assert_eq!(body2, "hello world");
+
+    let (status3, body3) = ws_upgrade_raw(relay_addr).await;
+    assert_eq!(
+        status3, 429,
+        "repeated initial 429 must be preserved instead of turning into 502"
+    );
+    assert_eq!(body3, "rate limited");
+
+    up_task.await.unwrap();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), relay_task).await;
+}

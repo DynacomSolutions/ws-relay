@@ -723,36 +723,52 @@ fn expand_matcher_specs(raw_specs: &[String]) -> Result<Vec<String>, String> {
             }
             continue;
         }
-        // If a single `prefix:` matcher contains commas (for example JSON text) and none of the
-        // subsequent comma-separated parts start with a known scheme, treat it as one matcher
-        // instead of corrupting it by splitting on every comma.
-        if trimmed.starts_with("prefix:") {
-            let parts: Vec<&str> = trimmed.split(',').collect();
-            if parts.len() > 1 {
-                let mut current = parts[0].to_string();
-                for part in &parts[1..] {
-                    let candidate = part.trim_start();
-                    if candidate.starts_with("prefix:")
-                        || candidate.starts_with("json:")
-                        || candidate.starts_with("effect-stream:")
-                    {
-                        expanded.push(current);
-                        current = candidate.to_string();
+        // Split comma-separated matcher lists while preserving commas inside any `prefix:` matcher
+        // (whether `prefix:` appears first or after other schemes like `json:` / `effect-stream:`).
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        let mut current: Option<String> = None;
+        for part in parts {
+            let candidate = part.trim_start();
+            let starts_scheme = candidate.starts_with("prefix:")
+                || candidate.starts_with("json:")
+                || candidate.starts_with("effect-stream:");
+            if let Some(ref mut cur) = current {
+                if starts_scheme {
+                    let finished = cur.trim();
+                    if !finished.is_empty() {
+                        expanded.push(finished.to_string());
+                    }
+                    *cur = candidate.to_string();
+                } else if cur.starts_with("prefix:") {
+                    cur.push(',');
+                    cur.push_str(part);
+                } else {
+                    let finished = cur.trim();
+                    if !finished.is_empty() {
+                        expanded.push(finished.to_string());
+                    }
+                    let next = part.trim();
+                    if !next.is_empty() {
+                        *cur = next.to_string();
                     } else {
-                        current.push(',');
-                        current.push_str(part);
+                        current = None;
                     }
                 }
-                if !current.trim().is_empty() {
-                    expanded.push(current);
+            } else {
+                let next = if starts_scheme {
+                    candidate
+                } else {
+                    part.trim()
+                };
+                if !next.is_empty() {
+                    current = Some(next.to_string());
                 }
-                continue;
             }
         }
-        for part in trimmed.split(',') {
-            let part = part.trim();
-            if !part.is_empty() {
-                expanded.push(part.to_string());
+        if let Some(cur) = current {
+            let finished = cur.trim();
+            if !finished.is_empty() {
+                expanded.push(finished.to_string());
             }
         }
     }
@@ -1109,5 +1125,19 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(cfg_csv.record_matchers.len(), 2);
+
+        // L1: Mixed matcher list where a later `prefix:` matcher contains commas.
+        let mixed = r#"json:type=sub,prefix:{"type":"watch","channel":"alpha",json:type=ping"#;
+        let cfg_mixed = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--record-match", mixed]),
+        ))
+        .unwrap();
+        assert_eq!(cfg_mixed.record_matchers.len(), 3);
+        assert!(cfg_mixed.record_matchers[1].matches(
+            &tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"watch","channel":"alpha","extra":1}"#.into()
+            ),
+            None
+        ));
     }
 }

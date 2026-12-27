@@ -311,14 +311,42 @@ impl PendingRpcEvents {
     pub fn has_request(&self) -> bool {
         self.had_request
     }
+
+    pub fn is_empty(&self) -> bool {
+        !self.had_request && self.added.is_empty() && self.removed.is_empty()
+    }
 }
 
 const DEFAULT_MAX_IN_FLIGHT_REQUESTS: usize = 1024;
 const DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES: usize = 262_144;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedKey {
+    Str(String),
+    Number(String),
+    Bool(bool),
+}
+
+impl RecordedKey {
+    fn as_str_key(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            Self::Number(_) | Self::Bool(_) => None,
+        }
+    }
+
+    fn display_str(&self) -> &str {
+        match self {
+            Self::Str(s) | Self::Number(s) => s.as_str(),
+            Self::Bool(true) => "true",
+            Self::Bool(false) => "false",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RecordedEntry {
-    key: Option<String>,
+    key: Option<RecordedKey>,
     message: Message,
     size: usize,
     /// For `orchestration.subscribeThread` subscriptions, tracks the latest delivered sequence
@@ -444,7 +472,7 @@ fn detect_thread_cursor_state(msg: &Message) -> Option<ThreadCursorState> {
     let Message::Text(text) = msg else {
         return None;
     };
-    if !text.contains("orchestration.subscribeThread") {
+    if !text.contains("orchestration.subscribeThread") && !text.contains('\\') {
         return None;
     }
     let probe = serde_json::from_str::<SubscribeThreadProbe>(text).ok()?;
@@ -728,7 +756,7 @@ impl FrameRecorder {
             && self
                 .entries
                 .iter()
-                .any(|entry| entry.key.as_deref() == Some(id))
+                .any(|entry| entry.key.as_ref().and_then(RecordedKey::as_str_key) == Some(id))
     }
 
     fn insert_in_flight(&mut self, id: String) -> Result<bool, InFlightLimitExceeded> {
@@ -775,8 +803,9 @@ impl FrameRecorder {
         let Message::Text(text) = msg else {
             return Ok(PendingRpcEvents::default());
         };
-        if !text.contains("\"_tag\"")
-            || (!text.contains("\"Request\"") && !text.contains("\"Interrupt\""))
+        if !text.contains('\\')
+            && (!text.contains("\"_tag\"")
+                || (!text.contains("\"Request\"") && !text.contains("\"Interrupt\"")))
         {
             return Ok(PendingRpcEvents::default());
         }
@@ -839,7 +868,7 @@ impl FrameRecorder {
         let Message::Text(text) = msg else {
             return;
         };
-        if !text.contains("\"_tag\"") || !text.contains("\"Interrupt\"") {
+        if !text.contains('\\') && (!text.contains("\"_tag\"") || !text.contains("\"Interrupt\"")) {
             return;
         }
         let mut to_remove = Vec::new();
@@ -882,7 +911,9 @@ impl FrameRecorder {
     // reach its upstream through the normal buffering path.
     fn forget_rpc_id(&mut self, id: &str) -> bool {
         let before = self.entries.len();
-        self.retain_entries(|entry| entry.key.as_deref() != Some(id));
+        self.retain_entries(|entry| {
+            entry.key.as_ref().and_then(RecordedKey::as_str_key) != Some(id)
+        });
         before != self.entries.len()
     }
 
@@ -904,7 +935,7 @@ impl FrameRecorder {
         let Message::Text(text) = msg else {
             return;
         };
-        if !text.contains("\"_tag\"") {
+        if !text.contains('\\') && !text.contains("\"_tag\"") {
             return;
         }
         let mut updates = Vec::new();
@@ -930,7 +961,10 @@ impl FrameRecorder {
                     UpstreamRpcAction::Exit(id) => {
                         self.remove_in_flight(&id);
                         if self.effect_streams {
-                            self.retain_entries(|entry| entry.key.as_deref() != Some(id.as_str()));
+                            self.retain_entries(|entry| {
+                                entry.key.as_ref().and_then(RecordedKey::as_str_key)
+                                    != Some(id.as_str())
+                            });
                         }
                     }
                     UpstreamRpcAction::Chunk { id, sequence } => {
@@ -945,7 +979,7 @@ impl FrameRecorder {
         let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.key.as_deref() == Some(id))
+            .find(|entry| entry.key.as_ref().and_then(RecordedKey::as_str_key) == Some(id))
         else {
             return;
         };
@@ -959,38 +993,62 @@ impl FrameRecorder {
         std::mem::take(&mut self.evicted_count)
     }
 
-    /// Checks whether `msg` cancels an already-recorded pre-gap subscription (either via an Effect
-    /// RPC `Interrupt` for a recorded `requestId`, or an `unrecord_match` matching a recorded key).
+    /// Checks whether `msg` cancels an already-recorded pre-gap subscription or a buffered
+    /// replacement subscription in `buffer` (either via an Effect RPC `Interrupt` for a stream
+    /// `requestId`, or an `unrecord_match` matching a key / unkeyed record matcher).
     ///
-    /// If so, removes that pre-gap subscription from the recorder and returns `true` so neither the
-    /// cancelled pre-gap subscription nor the redundant cancel frame needs to be sent to the new
-    /// upstream. Does NOT record new subscriptions, preserving F-13 client ordering during handover
-    /// gaps.
+    /// If so, removes matching subscriptions from both the recorder and `buffer` and returns
+    /// `true` so neither the cancelled subscription nor the redundant cancel frame is replayed to
+    /// the new upstream. Does NOT record new subscriptions, preserving F-13 client ordering during
+    /// handover gaps.
+    pub fn observe_unrecord_with_buffer(
+        &mut self,
+        msg: &Message,
+        buffer: &mut FrameBuffer,
+    ) -> bool {
+        self.observe_unrecord_inner(msg, Some(buffer))
+    }
+
+    /// Checks whether `msg` cancels an already-recorded pre-gap subscription (without reconciling
+    /// against a handover `FrameBuffer`).
     pub fn observe_unrecord_only(&mut self, msg: &Message) -> bool {
+        self.observe_unrecord_inner(msg, None)
+    }
+
+    fn observe_unrecord_inner(
+        &mut self,
+        msg: &Message,
+        mut buffer: Option<&mut FrameBuffer>,
+    ) -> bool {
         if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
             return false;
         }
-        if self.entries.is_empty() {
+        let buffer_empty = buffer.as_ref().is_none_or(|b| b.is_empty());
+        if self.entries.is_empty() && buffer_empty && self.in_flight_requests.is_empty() {
             return false;
         }
 
-        // Effect RPC Interrupt cancelling a pre-gap recorded stream.
+        // Effect RPC Interrupt cancelling a pre-gap recorded stream or buffered replacement stream.
         if self.effect_streams
             && let Message::Text(text) = msg
             && text.trim_start().starts_with('{')
-            && text.contains("\"_tag\"")
-            && text.contains("\"Interrupt\"")
+            && (text.contains('\\')
+                || (text.contains("\"_tag\"") && text.contains("\"Interrupt\"")))
             && let Ok(env) = serde_json::from_str::<RpcEnvelope>(text)
             && env.kind.as_deref() == Some("Interrupt")
             && let Some(id) = env.request_id.as_deref()
         {
             self.remove_in_flight(id);
-            if self.forget_rpc_id(id) {
+            let removed_recorded = self.forget_rpc_id(id);
+            let removed_buffered = buffer.as_deref_mut().is_some_and(|buf| {
+                buf.retain(|frame| !self.is_buffered_effect_stream_with_id(frame, id)) > 0
+            });
+            if removed_recorded || removed_buffered {
                 return true;
             }
         }
 
-        if self.unrecord_matchers.is_empty() {
+        if self.unrecord_matchers.is_empty() || (self.entries.is_empty() && buffer_empty) {
             return false;
         }
 
@@ -1013,13 +1071,215 @@ impl FrameRecorder {
                 return false;
             };
             let before = self.entries.len();
-            self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
-            self.entries.len() < before
+            self.retain_entries(|entry| entry.key.as_ref() != Some(&key));
+            let removed_recorded = self.entries.len() < before;
+            let removed_buffered = buffer.is_some_and(|buf| {
+                buf.retain(|frame| !self.is_buffered_record_with_key(frame, &key)) > 0
+            });
+            removed_recorded || removed_buffered
         } else {
+            let removed_recorded = !self.entries.is_empty();
             self.entries.clear();
             self.total_recorded_bytes = 0;
-            true
+            let removed_buffered = buffer
+                .is_some_and(|buf| buf.retain(|frame| !self.matches_any_record_matcher(frame)) > 0);
+            removed_recorded || removed_buffered
         }
+    }
+
+    fn is_buffered_effect_stream_with_id(&self, frame: &Message, id: &str) -> bool {
+        let Message::Text(text) = frame else {
+            return false;
+        };
+        if !text.trim_start().starts_with('{') {
+            return false;
+        }
+        let Ok(env) = serde_json::from_str::<RpcEnvelope>(text) else {
+            return false;
+        };
+        if env.id.as_ref().and_then(ScalarId::as_string_id) != Some(id) {
+            return false;
+        }
+        self.record_matchers.iter().any(|m| {
+            matches!(m, FrameMatcher::EffectStream(_)) && m.matches_envelope(frame, Some(&env))
+        })
+    }
+
+    fn is_buffered_record_with_key(&self, frame: &Message, key: &RecordedKey) -> bool {
+        if self.record_matchers.is_empty() {
+            return false;
+        }
+        let json_val: Option<Value> = match frame {
+            Message::Text(text) if text.trim_start().starts_with('{') => {
+                serde_json::from_str(text).ok()
+            }
+            _ => None,
+        };
+        if !self
+            .record_matchers
+            .iter()
+            .any(|m| m.matches(frame, json_val.as_ref()))
+        {
+            return false;
+        }
+        self.extract_key(json_val.as_ref()).as_ref() == Some(key)
+    }
+
+    fn matches_any_record_matcher(&self, frame: &Message) -> bool {
+        if self.record_matchers.is_empty() {
+            return false;
+        }
+        let json_val: Option<Value> = match frame {
+            Message::Text(text) if text.trim_start().starts_with('{') => {
+                serde_json::from_str(text).ok()
+            }
+            _ => None,
+        };
+        self.record_matchers
+            .iter()
+            .any(|m| m.matches(frame, json_val.as_ref()))
+    }
+
+    /// Classifies `msg` WITHOUT mutating recorded subscriptions or in-flight state.
+    ///
+    /// Returns `(would_mutate_recorder, pending_rpc)` where `would_mutate_recorder` is `true` if
+    /// `observe(msg)` would record or unrecord a subscription, and `pending_rpc` holds any
+    /// non-subscription RPC request tracking events validated against in-flight limits.
+    pub fn prepare_send(
+        &self,
+        msg: &Message,
+    ) -> Result<(bool, PendingRpcEvents), InFlightLimitExceeded> {
+        if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
+            return Ok((false, PendingRpcEvents::default()));
+        }
+
+        let size = message_byte_len(msg);
+        let can_record = !(self.record_matchers.is_empty() && self.unrecord_matchers.is_empty())
+            && self.max_recorded_bytes > 0
+            && size <= self.max_recorded_bytes;
+
+        if !can_record {
+            let pending = self.prepare_sent_request(msg)?;
+            return Ok((false, pending));
+        }
+
+        if self.uses_only_rpc_envelope() {
+            let trimmed_first = match msg {
+                Message::Text(text) => text.trim_start().as_bytes().first().copied(),
+                _ => None,
+            };
+            if let (Message::Text(text), Some(b'{')) = (msg, trimmed_first) {
+                let needs_parse = self.effect_streams
+                    || self.key_path.is_some()
+                    || text.contains('\\')
+                    || (text.contains("\"_tag\"")
+                        && (text.contains("\"Request\"") || text.contains("\"Interrupt\"")));
+                let envelope = if needs_parse {
+                    serde_json::from_str::<RpcEnvelope>(text).ok()
+                } else {
+                    None
+                };
+                let would_mutate = self.would_observe_with_envelope(msg, envelope.as_ref());
+                if would_mutate {
+                    return Ok((true, PendingRpcEvents::default()));
+                }
+                if let Some(env) = envelope {
+                    let mut collector = InFlightEventCollector::new(self);
+                    collector.visit_envelope(env)?;
+                    return Ok((false, collector.pending));
+                }
+                return Ok((false, PendingRpcEvents::default()));
+            }
+            let would_mutate = self.would_observe_with_envelope(msg, None);
+            if would_mutate {
+                return Ok((true, PendingRpcEvents::default()));
+            }
+            if trimmed_first == Some(b'[') {
+                let pending = self.prepare_sent_request(msg)?;
+                return Ok((false, pending));
+            }
+            return Ok((false, PendingRpcEvents::default()));
+        }
+
+        let parsed_value = match msg {
+            Message::Text(text) => serde_json::from_str::<Value>(text).ok(),
+            _ => None,
+        };
+        let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
+        let would_mutate = self.would_observe_with_value(msg, parsed_obj);
+        if would_mutate {
+            return Ok((true, PendingRpcEvents::default()));
+        }
+        if let Some(val) = parsed_value.as_ref() {
+            let mut collector = InFlightEventCollector::new(self);
+            collector.collect_value(val)?;
+            return Ok((false, collector.pending));
+        }
+        Ok((false, PendingRpcEvents::default()))
+    }
+
+    fn would_observe_with_envelope(&self, msg: &Message, envelope: Option<&RpcEnvelope>) -> bool {
+        if let Some(env) = envelope
+            && env.kind.as_deref() == Some("Interrupt")
+            && let Some(id) = env.request_id.as_deref()
+            && self.effect_streams
+            && self.is_recorded_effect_stream_id(id)
+        {
+            return true;
+        }
+        if self
+            .unrecord_matchers
+            .iter()
+            .any(|m| m.matches_envelope(msg, envelope))
+        {
+            if self.key_path.is_some() {
+                return envelope
+                    .and_then(|env| env.id.as_ref())
+                    .and_then(ScalarId::to_recorded_key)
+                    .is_some();
+            }
+            return true;
+        }
+        if self
+            .record_matchers
+            .iter()
+            .any(|m| m.matches_envelope(msg, envelope))
+        {
+            if self.key_path.is_some() {
+                return envelope
+                    .and_then(|env| env.id.as_ref())
+                    .and_then(ScalarId::to_recorded_key)
+                    .is_some();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn would_observe_with_value(&self, msg: &Message, parsed_json: Option<&Value>) -> bool {
+        if self.effect_streams
+            && let Some(frame) = parsed_json
+            && frame.get("_tag").and_then(Value::as_str) == Some("Interrupt")
+            && let Some(id) = frame.get("requestId").and_then(Value::as_str)
+            && self.is_recorded_effect_stream_id(id)
+        {
+            return true;
+        }
+        if self
+            .unrecord_matchers
+            .iter()
+            .any(|m| m.matches(msg, parsed_json))
+        {
+            return self.key_path.is_none() || self.extract_key(parsed_json).is_some();
+        }
+        if self
+            .record_matchers
+            .iter()
+            .any(|m| m.matches(msg, parsed_json))
+        {
+            return self.key_path.is_none() || self.extract_key(parsed_json).is_some();
+        }
+        false
     }
 
     fn uses_only_rpc_envelope(&self) -> bool {
@@ -1036,10 +1296,12 @@ impl FrameRecorder {
                     .is_some_and(|p| p.len() == 1 && p[0] == "id"))
     }
 
-    fn record_entry(&mut self, msg: &Message, key: Option<String>, size: usize) {
+    fn record_entry(&mut self, msg: &Message, key: Option<RecordedKey>, size: usize) {
         if let Some(ref k) = key {
-            self.remove_in_flight(k);
-            self.retain_entries(|entry| entry.key.as_deref() != Some(k.as_str()));
+            if let Some(str_key) = k.as_str_key() {
+                self.remove_in_flight(str_key);
+            }
+            self.retain_entries(|entry| entry.key.as_ref() != Some(k));
         } else {
             self.retain_entries(|entry| entry.message != *msg);
         }
@@ -1053,7 +1315,11 @@ impl FrameRecorder {
             self.total_recorded_bytes = self.total_recorded_bytes.saturating_sub(removed.size);
             self.evicted_count += 1;
             warn!(
-                evicted_key = removed.key.as_deref().unwrap_or("<unkeyed>"),
+                evicted_key = removed
+                    .key
+                    .as_ref()
+                    .map(RecordedKey::display_str)
+                    .unwrap_or("<unkeyed>"),
                 evicted_bytes = removed.size,
                 max_recorded = self.max_recorded,
                 max_recorded_bytes = self.max_recorded_bytes,
@@ -1098,14 +1364,12 @@ impl FrameRecorder {
             let key = if self.key_path.is_some() {
                 envelope
                     .and_then(|env| env.id.as_ref())
-                    .map(ScalarId::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(ToString::to_string)
+                    .and_then(ScalarId::to_recorded_key)
             } else {
                 None
             };
             if let Some(key) = key {
-                self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
+                self.retain_entries(|entry| entry.key.as_ref() != Some(&key));
             } else if self.key_path.is_some() {
                 return ObserveOutcome::Ignored;
             } else {
@@ -1123,9 +1387,7 @@ impl FrameRecorder {
             let key = if self.key_path.is_some() {
                 envelope
                     .and_then(|env| env.id.as_ref())
-                    .map(ScalarId::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(ToString::to_string)
+                    .and_then(ScalarId::to_recorded_key)
             } else {
                 None
             };
@@ -1172,6 +1434,7 @@ impl FrameRecorder {
             if let (Message::Text(text), Some(b'{')) = (msg, trimmed_first) {
                 let needs_parse = self.effect_streams
                     || self.key_path.is_some()
+                    || text.contains('\\')
                     || (text.contains("\"_tag\"")
                         && (text.contains("\"Request\"") || text.contains("\"Interrupt\"")));
                 let envelope = if needs_parse {
@@ -1244,7 +1507,7 @@ impl FrameRecorder {
             .any(|m| m.matches(msg, parsed_json))
         {
             if let Some(key) = self.extract_key(parsed_json) {
-                self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
+                self.retain_entries(|entry| entry.key.as_ref() != Some(&key));
             } else if self.key_path.is_some() {
                 // When a key field is configured, ignore unrecord frames missing a valid scalar key
                 // instead of wiping all subscriptions on a malformed frame.
@@ -1300,8 +1563,8 @@ impl FrameRecorder {
                 let needs_parse = self.effect_streams
                     || self.key_path.is_some()
                     || (!self.in_flight_requests.is_empty()
-                        && text.contains("\"_tag\"")
-                        && text.contains("\"Interrupt\""));
+                        && (text.contains('\\')
+                            || (text.contains("\"_tag\"") && text.contains("\"Interrupt\""))));
                 let envelope = if needs_parse {
                     serde_json::from_str::<RpcEnvelope>(text).ok()
                 } else {
@@ -1338,13 +1601,18 @@ impl FrameRecorder {
                 && let Some(updated) = splice_thread_cursor_json(request, seq)
             {
                 let new_total = total.saturating_sub(entry.size) + updated.len();
+                let updated_msg = Message::Text(updated.into());
                 if new_total <= max_bytes {
                     total = new_total;
-                    entry.size = updated.len();
-                    entry.message = Message::Text(updated.into());
+                    entry.size = message_byte_len(&updated_msg);
+                    entry.message = updated_msg.clone();
                     cursor.initial_after_sequence = Some(seq);
                     cursor.latest_sequence = None;
                 }
+                // Always emit the freshly spliced cursor frame even when the recorder byte
+                // budget is full, rather than silently replaying a stale cursor.
+                out.push(updated_msg);
+                continue;
             }
             out.push(entry.message.clone());
         }
@@ -1372,7 +1640,7 @@ impl FrameRecorder {
         self.total_recorded_bytes = total;
     }
 
-    fn extract_key(&self, parsed_json: Option<&Value>) -> Option<String> {
+    fn extract_key(&self, parsed_json: Option<&Value>) -> Option<RecordedKey> {
         let path = self.key_path.as_ref()?;
         let root = parsed_json?;
         if !root.is_object() {
@@ -1380,9 +1648,9 @@ impl FrameRecorder {
         }
         let val = lookup_json_path(root, path)?;
         match val {
-            Value::String(s) if !s.is_empty() => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            Value::Bool(b) => Some(b.to_string()),
+            Value::String(s) if !s.is_empty() => Some(RecordedKey::Str(s.clone())),
+            Value::Number(n) => Some(RecordedKey::Number(n.to_string())),
+            Value::Bool(b) => Some(RecordedKey::Bool(*b)),
             _ => None,
         }
     }
@@ -1582,6 +1850,30 @@ impl FrameBuffer {
         Some(msg)
     }
 
+    pub fn retain<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&Message) -> bool,
+    {
+        let mut removed = 0usize;
+        let mut released_bytes = 0usize;
+        self.frames.retain(|(msg, size)| {
+            if keep(msg) {
+                true
+            } else {
+                removed += 1;
+                released_bytes += *size;
+                false
+            }
+        });
+        if released_bytes > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(released_bytes);
+            if let Some(ref budget) = self.global_budget {
+                budget.release(released_bytes);
+            }
+        }
+        removed
+    }
+
     pub fn clear(&mut self) {
         self.frames.clear();
         if self.total_bytes > 0 {
@@ -1677,20 +1969,24 @@ enum UpstreamRpcAction {
 
 enum ScalarId {
     Str(String),
-    Other(String),
+    Number(String),
+    Bool(bool),
 }
 
 impl ScalarId {
-    fn as_str(&self) -> &str {
+    fn to_recorded_key(&self) -> Option<RecordedKey> {
         match self {
-            Self::Str(s) | Self::Other(s) => s.as_str(),
+            Self::Str(s) if !s.is_empty() => Some(RecordedKey::Str(s.clone())),
+            Self::Str(_) => None,
+            Self::Number(n) => Some(RecordedKey::Number(n.clone())),
+            Self::Bool(b) => Some(RecordedKey::Bool(*b)),
         }
     }
 
     fn as_string_id(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
-            Self::Other(_) => None,
+            Self::Number(_) | Self::Bool(_) => None,
         }
     }
 }
@@ -1717,19 +2013,19 @@ where
         }
 
         fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-            Ok(Some(ScalarId::Other(v.to_string())))
+            Ok(Some(ScalarId::Bool(v)))
         }
 
         fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(Some(ScalarId::Other(v.to_string())))
+            Ok(Some(ScalarId::Number(v.to_string())))
         }
 
         fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(Some(ScalarId::Other(v.to_string())))
+            Ok(Some(ScalarId::Number(v.to_string())))
         }
 
         fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-            Ok(Some(ScalarId::Other(v.to_string())))
+            Ok(Some(ScalarId::Number(v.to_string())))
         }
 
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -2996,5 +3292,132 @@ mod tests {
                 "expected {bad:?} to be rejected by FrameMatcher::parse"
             );
         }
+    }
+
+    #[test]
+    fn h3_cancelled_replacement_subscription_during_handover_does_not_resurrect() {
+        // Generic keyed subscription: pre-gap S1, gap replacement S2, gap cancel U -> neither replays.
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("json:type=sub").unwrap()],
+            vec![FrameMatcher::parse("json:type=unsub").unwrap()],
+            Some("id"),
+            16,
+            4096,
+        );
+        let budget = Arc::new(GlobalHandoverBufferBudget::new(4096));
+        let mut buffer = FrameBuffer::with_global_budget(16, 4096, Arc::clone(&budget));
+
+        let s1 = Message::Text(r#"{"type":"sub","id":"k1","v":1}"#.into());
+        let s2 = Message::Text(r#"{"type":"sub","id":"k1","v":2}"#.into());
+        let cmd = Message::Text(r#"{"type":"cmd","v":1}"#.into());
+        let cancel = Message::Text(r#"{"type":"unsub","id":"k1"}"#.into());
+
+        assert_eq!(recorder.observe(&s1), ObserveOutcome::Recorded);
+        assert_eq!(
+            buffer.push_checked(cmd.clone()),
+            BufferPushOutcome::Buffered
+        );
+        assert_eq!(buffer.push_checked(s2), BufferPushOutcome::Buffered);
+
+        assert!(recorder.observe_unrecord_with_buffer(&cancel, &mut buffer));
+        assert!(recorder.replay_frames().is_empty());
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.pop_front(), Some(cmd));
+        assert_eq!(budget.used_bytes(), 0);
+
+        // Effect RPC stream: pre-gap stream S1, gap replacement S2 with same id, gap Interrupt -> neither replays.
+        let mut rpc_rec = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:orchestration.subscribeThread").unwrap()],
+            vec![],
+            None,
+            16,
+            4096,
+        );
+        let rpc_s1 = Message::Text(
+            r#"{"_tag":"Request","id":"st-1","tag":"orchestration.subscribeThread","payload":{"threadId":"t1"}}"#.into(),
+        );
+        let rpc_s2 = Message::Text(
+            r#"{"_tag":"Request","id":"st-1","tag":"orchestration.subscribeThread","payload":{"threadId":"t2"}}"#.into(),
+        );
+        let rpc_cancel = Message::Text(r#"{"_tag":"Interrupt","requestId":"st-1"}"#.into());
+        assert_eq!(rpc_rec.observe(&rpc_s1), ObserveOutcome::Recorded);
+        assert_eq!(buffer.push_checked(rpc_s2), BufferPushOutcome::Buffered);
+        assert!(rpc_rec.observe_unrecord_with_buffer(&rpc_cancel, &mut buffer));
+        assert!(rpc_rec.replay_frames().is_empty());
+        assert!(buffer.is_empty());
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn m5_escaped_json_method_names_advance_cursor_and_full_recorder_never_replays_stale_cursor() {
+        // Escaped JSON method name (`\u0073` = 's') must still be detected for cursor tracking.
+        let sub_escaped = Message::Text(
+            r#"{"_tag":"Request","id":"esc-1","tag":"orchestration.\u0073ubscribeThread","payload":{"threadId":"t1"}}"#.into(),
+        );
+        let exact_budget = message_byte_len(&sub_escaped);
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:orchestration.subscribeThread").unwrap()],
+            vec![],
+            None,
+            8,
+            exact_budget, // Recorder is completely full after recording `sub_escaped`.
+        );
+        assert_eq!(recorder.observe(&sub_escaped), ObserveOutcome::Recorded);
+        assert_eq!(recorder.total_recorded_bytes(), exact_budget);
+
+        // Escaped upstream `_tag` ("Chun\u006b") must still advance the cursor.
+        let chunk_escaped = Message::Text(
+            r#"{"_tag":"Chun\u006b","requestId":"esc-1","values":[{"kind":"event","sequence":42}]}"#
+                .into(),
+        );
+        recorder.observe_upstream(&chunk_escaped);
+
+        // Even though recorder is at max_recorded_bytes, replay_frames() MUST emit afterSequence:42
+        // instead of silently replaying the stale cursor.
+        let replayed = recorder.replay_frames();
+        assert_eq!(replayed.len(), 1);
+        let Message::Text(replayed_text) = &replayed[0] else {
+            panic!("expected text frame");
+        };
+        let parsed: Value = serde_json::from_str(replayed_text).unwrap();
+        assert_eq!(parsed["payload"]["afterSequence"], Value::from(42));
+        assert!(recorder.total_recorded_bytes() <= exact_budget);
+
+        // Subsequent advance to 99 must also be reflected on the next replay.
+        let chunk_99 = Message::Text(
+            r#"{"_tag":"Chunk","requestId":"esc-1","values":[{"kind":"event","sequence":99}]}"#
+                .into(),
+        );
+        recorder.observe_upstream(&chunk_99);
+        let replayed2 = recorder.replay_frames();
+        let Message::Text(replayed_text2) = &replayed2[0] else {
+            panic!("expected text frame");
+        };
+        let parsed2: Value = serde_json::from_str(replayed_text2).unwrap();
+        assert_eq!(parsed2["payload"]["afterSequence"], Value::from(99));
+    }
+
+    #[test]
+    fn l2_generic_recorder_distinguishes_numeric_and_string_keys() {
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("json:type=sub").unwrap()],
+            vec![FrameMatcher::parse("json:type=unsub").unwrap()],
+            Some("id"),
+            16,
+            4096,
+        );
+        let num_sub = Message::Text(r#"{"type":"sub","id":1,"kind":"num"}"#.into());
+        let str_sub = Message::Text(r#"{"type":"sub","id":"1","kind":"str"}"#.into());
+        assert_eq!(recorder.observe(&num_sub), ObserveOutcome::Recorded);
+        assert_eq!(recorder.observe(&str_sub), ObserveOutcome::Recorded);
+        assert_eq!(
+            recorder.replay_frames(),
+            vec![num_sub.clone(), str_sub.clone()]
+        );
+
+        // Unsubscribing numeric id 1 must NOT remove string id "1".
+        let num_unsub = Message::Text(r#"{"type":"unsub","id":1}"#.into());
+        assert_eq!(recorder.observe(&num_unsub), ObserveOutcome::Unrecorded);
+        assert_eq!(recorder.replay_frames(), vec![str_sub]);
     }
 }
