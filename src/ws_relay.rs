@@ -369,6 +369,7 @@ pub async fn handle_websocket_upgrade(
         .header(CONNECTION, "Upgrade")
         .header(SEC_WEBSOCKET_ACCEPT, accept_key);
 
+    let negotiated_subprotocol = extract_negotiated_subprotocol(upstream_resp.headers());
     if let Some(proto) = upstream_resp.headers().get(SEC_WEBSOCKET_PROTOCOL) {
         resp_builder = resp_builder.header(SEC_WEBSOCKET_PROTOCOL, proto);
     }
@@ -403,6 +404,7 @@ pub async fn handle_websocket_upgrade(
                     downstream_ws,
                     upstream_ws,
                     spec,
+                    negotiated_subprotocol,
                     config,
                     metrics,
                     handover_buffer_budget,
@@ -522,6 +524,26 @@ fn is_non_retryable_ws_connect_error(err: &WsConnectError) -> bool {
     }
 }
 
+fn extract_negotiated_subprotocol(headers: &http::HeaderMap) -> Vec<Vec<u8>> {
+    headers
+        .get_all(SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .map(|v| {
+            let bytes = v.as_bytes();
+            let start = bytes
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .unwrap_or(bytes.len());
+            let end = bytes
+                .iter()
+                .rposition(|b| !b.is_ascii_whitespace())
+                .map_or(start, |i| i + 1);
+            bytes[start..end].to_vec()
+        })
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 fn is_hop_by_hop_response_header(name: &str) -> bool {
     matches!(
         name,
@@ -529,7 +551,9 @@ fn is_hop_by_hop_response_header(name: &str) -> bool {
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
+            | "proxy-connection"
             | "te"
+            | "trailer"
             | "trailers"
             | "transfer-encoding"
             | "upgrade"
@@ -539,9 +563,19 @@ fn is_hop_by_hop_response_header(name: &str) -> bool {
 
 fn forward_upstream_ws_rejection(resp: http::Response<Bytes>) -> Response<ProxyBody> {
     let status = resp.status();
+    let connection_headers: Vec<HeaderName> = resp
+        .headers()
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
     let mut builder = Response::builder().status(status);
     for (name, value) in resp.headers() {
-        if !is_hop_by_hop_response_header(name.as_str()) {
+        if !is_hop_by_hop_response_header(name.as_str())
+            && !connection_headers.iter().any(|h| h == name)
+        {
             builder = builder.header(name, value);
         }
     }
@@ -677,7 +711,11 @@ async fn connect_initial_upstream(
             }
         };
 
-        last_err = Some(attempt_err);
+        if matches!(attempt_err, WsConnectError::HttpRejected(_))
+            || !matches!(last_err, Some(WsConnectError::HttpRejected(_)))
+        {
+            last_err = Some(attempt_err);
+        }
 
         let now = Instant::now();
         if now >= deadline {
@@ -816,17 +854,20 @@ async fn connect_upstream_once_with_uri(
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let (resp_parts, mut body) = resp.into_parts();
             let mut body_bytes = Vec::new();
-            while let Some(frame_res) = body.frame().await {
+            while body_bytes.len() < MAX_WS_REJECTION_BODY_BYTES {
+                let Some(frame_res) = body.frame().await else {
+                    break;
+                };
                 match frame_res {
                     Ok(frame) => {
                         if let Some(data) = frame.data_ref() {
                             let remaining =
                                 MAX_WS_REJECTION_BODY_BYTES.saturating_sub(body_bytes.len());
-                            if remaining == 0 {
-                                break;
-                            }
                             let take = data.len().min(remaining);
                             body_bytes.extend_from_slice(&data[..take]);
+                            if body_bytes.len() >= MAX_WS_REJECTION_BODY_BYTES {
+                                break;
+                            }
                         }
                     }
                     Err(err) => {
@@ -1173,6 +1214,7 @@ struct PendingUpstreamFrame {
     msg: Message,
     pending_rpc: crate::recorder::PendingRpcEvents,
     is_rpc_committed: bool,
+    rpc_handled_at_enqueue: bool,
 }
 
 struct UpstreamWriter {
@@ -1311,8 +1353,10 @@ impl UpstreamWriter {
 }
 
 enum RelayLoopExit {
-    /// Upstream failed or closed with a handover-eligible code.
+    /// Upstream failed or closed with a handover-eligible code (no close ack needed).
     Reconnect,
+    /// Upstream initiated a handover-eligible Close frame; flush automatic close ack before reconnecting.
+    ReconnectWithCloseAck,
     /// Session should end; close upstream with the optional frame and finish downstream.
     CloseSession(Option<CloseFrame>),
     /// Upstream initiated a deliberate close; flush automatic close ack to upstream and finish downstream.
@@ -1346,8 +1390,8 @@ async fn push_handover_buffer_checked(
     metrics: &Metrics,
     spec: &UpstreamConnectSpec,
 ) -> bool {
-    let incoming_is_rpc = match recorder.prepare_sent_request(&msg) {
-        Ok(p) => p.has_request(),
+    let incoming_is_rpc = match recorder.prepare_send(&msg) {
+        Ok((would_mutate_recorder, p)) => !would_mutate_recorder && p.has_request(),
         Err(err) => {
             warn!(
                 error = %err,
@@ -1365,8 +1409,8 @@ async fn push_handover_buffer_checked(
     };
 
     let frame_has_rpc_request = |m: &Message| -> bool {
-        match recorder.prepare_sent_request(m) {
-            Ok(p) => p.has_request(),
+        match recorder.prepare_send(m) {
+            Ok((would_mutate_recorder, p)) => !would_mutate_recorder && p.has_request(),
             Err(_) => true,
         }
     };
@@ -1512,10 +1556,15 @@ fn commit_confirmed_upstream(
     let done = confirmed_seq.load(Ordering::Acquire);
     while pending_upstream.front().is_some_and(|f| f.seq <= done) {
         let frame = pending_upstream.pop_front().expect("front just checked");
-        let outcome = recorder.observe(&frame.msg);
+        let outcome = if frame.rpc_handled_at_enqueue {
+            recorder.observe_subscriptions_only(&frame.msg)
+        } else {
+            recorder.observe(&frame.msg)
+        };
         flush_eviction_metrics(recorder, metrics);
         if outcome == ObserveOutcome::Ignored
             && !frame.is_rpc_committed
+            && !frame.rpc_handled_at_enqueue
             && !frame.pending_rpc.is_empty()
         {
             let _ = recorder.commit_sent_request(&frame.pending_rpc);
@@ -1523,10 +1572,12 @@ fn commit_confirmed_upstream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_relay_session(
     downstream: DownstreamWs,
     mut upstream: UpstreamWs,
     spec: UpstreamConnectSpec,
+    negotiated_subprotocol: Vec<Vec<u8>>,
     config: Arc<RuntimeConfig>,
     metrics: Arc<Metrics>,
     handover_buffer_budget: Arc<GlobalHandoverBufferBudget>,
@@ -1672,7 +1723,10 @@ async fn run_relay_session(
                                     break RelayLoopExit::CloseSession(None);
                                 }
                             };
-                            let is_rpc_committed = if !would_mutate_recorder && pending_rpc.has_request() {
+                            let rpc_handled_at_enqueue = !would_mutate_recorder;
+                            let is_rpc_committed = if rpc_handled_at_enqueue
+                                && !pending_rpc.is_empty()
+                            {
                                 if let Err(err) = recorder.commit_sent_request(&pending_rpc) {
                                     warn!(
                                         error = %err,
@@ -1698,6 +1752,7 @@ async fn run_relay_session(
                                 msg: msg.clone(),
                                 pending_rpc,
                                 is_rpc_committed,
+                                rpc_handled_at_enqueue,
                             });
                             if let Err(mpsc::error::TrySendError::Closed(_)) =
                                 up_tx.try_send(UpstreamOutItem::Data { seq, msg })
@@ -1750,7 +1805,7 @@ async fn run_relay_session(
                         Some(Ok(Message::Close(frame))) => {
                             if should_handover_on_close(frame.as_ref(), &config.handover_close_codes) {
                                 info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket with restart/transient code; holding downstream open");
-                                break RelayLoopExit::Reconnect;
+                                break RelayLoopExit::ReconnectWithCloseAck;
                             }
                             info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket with deliberate close code; forwarding to downstream");
                             down_writer.send_close(frame).await;
@@ -1812,6 +1867,20 @@ async fn run_relay_session(
                     up_handle.abort();
                     let _ = up_handle.await;
                 }
+                drop(up_read);
+            }
+            RelayLoopExit::ReconnectWithCloseAck => {
+                if !up_handle_finished {
+                    let writer = UpstreamWriter {
+                        tx: up_tx,
+                        confirmed_seq: Arc::clone(&up_confirmed_seq),
+                        handle: up_handle,
+                    };
+                    writer.close_ack_and_drop().await;
+                } else {
+                    drop(up_tx);
+                }
+                drop(up_read);
             }
             RelayLoopExit::CloseSession(frame) => {
                 let writer = UpstreamWriter {
@@ -1901,6 +1970,7 @@ async fn run_relay_session(
             &down_writer,
             &mut keepalive,
             &spec,
+            &negotiated_subprotocol,
             &config,
             &metrics,
             &mut recorder,
@@ -2067,6 +2137,7 @@ async fn reconnect_upstream(
     down_writer: &DownstreamWriter,
     keepalive: &mut DownstreamKeepalive,
     spec: &UpstreamConnectSpec,
+    expected_subprotocol: &[Vec<u8>],
     config: &RuntimeConfig,
     metrics: &Metrics,
     recorder: &mut FrameRecorder,
@@ -2206,7 +2277,30 @@ async fn reconnect_upstream(
         };
 
         match connect_result {
-            Some(Ok((mut new_upstream, _))) => {
+            Some(Ok((mut new_upstream, new_resp))) => {
+                let actual_subprotocol = extract_negotiated_subprotocol(new_resp.headers());
+                if actual_subprotocol != expected_subprotocol {
+                    warn!(
+                        upstream = %spec.redacted_uri(),
+                        "replacement upstream negotiated mismatched Sec-WebSocket-Protocol; closing downstream"
+                    );
+                    let _ = new_upstream
+                        .close(Some(CloseFrame {
+                            code: CloseCode::Protocol,
+                            reason: "subprotocol mismatch".into(),
+                        }))
+                        .await;
+                    metrics
+                        .failed_handovers_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    down_writer
+                        .send_close(Some(CloseFrame {
+                            code: CloseCode::Restart,
+                            reason: "upstream subprotocol mismatch".into(),
+                        }))
+                        .await;
+                    return ReconnectOutcome::DownstreamClosed;
+                }
                 let replay_result = {
                     let replay_fut = tokio::time::timeout_at(
                         attempt_deadline,
@@ -3109,12 +3203,14 @@ mod tests {
                 msg: cmd1.clone(),
                 pending_rpc: Default::default(),
                 is_rpc_committed: false,
+                rpc_handled_at_enqueue: false,
             },
             PendingUpstreamFrame {
                 seq: 2,
                 msg: sub1.clone(),
                 pending_rpc: Default::default(),
                 is_rpc_committed: false,
+                rpc_handled_at_enqueue: false,
             },
         ]);
 
@@ -3280,5 +3376,33 @@ mod tests {
             .map(|(_, v)| v.to_str().unwrap())
             .collect();
         assert_eq!(xff_vals, vec!["6.6.6.6, 203.0.113.9, 10.0.0.5"]);
+    }
+
+    #[test]
+    fn rejection_strips_connection_nominated_and_trailer_headers() {
+        let upstream_resp = http::Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(CONNECTION, "keep-alive, X-Hop-Secret, x-internal-hop")
+            .header("x-hop-secret", "drop-me")
+            .header("x-internal-hop", "drop-me-too")
+            .header("trailer", "X-Checksum")
+            .header("trailers", "1")
+            .header("keep-alive", "timeout=5")
+            .header("retry-after", "10")
+            .header("x-end-to-end", "preserve-me")
+            .body(Bytes::from_static(b"slow down"))
+            .unwrap();
+
+        let forwarded = forward_upstream_ws_rejection(upstream_resp);
+        assert_eq!(forwarded.status(), StatusCode::TOO_MANY_REQUESTS);
+        let headers = forwarded.headers();
+        assert!(headers.get(CONNECTION).is_none());
+        assert!(headers.get("x-hop-secret").is_none());
+        assert!(headers.get("x-internal-hop").is_none());
+        assert!(headers.get("trailer").is_none());
+        assert!(headers.get("trailers").is_none());
+        assert!(headers.get("keep-alive").is_none());
+        assert_eq!(headers.get("retry-after").unwrap(), "10");
+        assert_eq!(headers.get("x-end-to-end").unwrap(), "preserve-me");
     }
 }

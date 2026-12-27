@@ -917,6 +917,66 @@ impl FrameRecorder {
         before != self.entries.len()
     }
 
+    fn forget_rpc_batch(&mut self, value: &Value) -> bool {
+        match value {
+            Value::Array(batch) => {
+                let mut removed = false;
+                for item in batch {
+                    if self.forget_rpc_batch(item) {
+                        removed = true;
+                    }
+                }
+                removed
+            }
+            Value::Object(_) => self.forget_rpc(value, "Interrupt"),
+            _ => false,
+        }
+    }
+
+    fn observe_batched_interrupts_in_msg(
+        &mut self,
+        msg: &Message,
+        clear_in_flight: bool,
+    ) -> ObserveOutcome {
+        let should_clear_in_flight = clear_in_flight && !self.in_flight_requests.is_empty();
+        let should_forget_streams = self.effect_streams && !self.entries.is_empty();
+        if !should_clear_in_flight && !should_forget_streams {
+            return ObserveOutcome::Ignored;
+        }
+        let Message::Text(text) = msg else {
+            return ObserveOutcome::Ignored;
+        };
+        if !text.contains('\\') && (!text.contains("\"_tag\"") || !text.contains("\"Interrupt\"")) {
+            return ObserveOutcome::Ignored;
+        }
+        let mut interrupt_ids = Vec::new();
+        let mut on_envelope = |env: RpcEnvelope| -> Result<(), ()> {
+            if env.kind.as_deref() == Some("Interrupt")
+                && let Some(id) = env.request_id.filter(|id| !id.is_empty())
+            {
+                interrupt_ids.push(id);
+            }
+            Ok(())
+        };
+        if parse_rpc_envelopes(text, &mut on_envelope).is_err() || interrupt_ids.is_empty() {
+            return ObserveOutcome::Ignored;
+        }
+        let mut removed_stream = false;
+        for id in &interrupt_ids {
+            if should_clear_in_flight {
+                self.remove_in_flight(id);
+            }
+            if should_forget_streams && self.forget_rpc_id(id) {
+                removed_stream = true;
+            }
+        }
+        if removed_stream {
+            ObserveOutcome::Unrecorded
+        } else {
+            ObserveOutcome::Ignored
+        }
+    }
+
     fn forget_rpc(&mut self, frame: &Value, kind: &str) -> bool {
         if frame.get("_tag").and_then(Value::as_str) != Some(kind) {
             return false;
@@ -1028,23 +1088,44 @@ impl FrameRecorder {
             return false;
         }
 
-        // Effect RPC Interrupt cancelling a pre-gap recorded stream or buffered replacement stream.
+        // Effect RPC Interrupt (single object or batched JSON array) cancelling a pre-gap
+        // recorded stream or buffered replacement stream.
         if self.effect_streams
             && let Message::Text(text) = msg
-            && text.trim_start().starts_with('{')
+            && matches!(
+                text.trim_start().as_bytes().first(),
+                Some(b'{') | Some(b'[')
+            )
             && (text.contains('\\')
                 || (text.contains("\"_tag\"") && text.contains("\"Interrupt\"")))
-            && let Ok(env) = serde_json::from_str::<RpcEnvelope>(text)
-            && env.kind.as_deref() == Some("Interrupt")
-            && let Some(id) = env.request_id.as_deref()
         {
-            self.remove_in_flight(id);
-            let removed_recorded = self.forget_rpc_id(id);
-            let removed_buffered = buffer.as_deref_mut().is_some_and(|buf| {
-                buf.retain(|frame| !self.is_buffered_effect_stream_with_id(frame, id)) > 0
-            });
-            if removed_recorded || removed_buffered {
-                return true;
+            let mut interrupt_ids: Vec<String> = Vec::new();
+            let mut has_non_interrupt = false;
+            let mut on_envelope = |env: RpcEnvelope| -> Result<(), ()> {
+                if env.kind.as_deref() == Some("Interrupt")
+                    && let Some(id) = env.request_id.filter(|id| !id.is_empty())
+                {
+                    interrupt_ids.push(id);
+                } else {
+                    has_non_interrupt = true;
+                }
+                Ok(())
+            };
+            if parse_rpc_envelopes(text, &mut on_envelope).is_ok() && !interrupt_ids.is_empty() {
+                let mut all_cancelled = !has_non_interrupt;
+                for id in &interrupt_ids {
+                    self.remove_in_flight(id);
+                    let removed_recorded = self.forget_rpc_id(id);
+                    let removed_buffered = buffer.as_deref_mut().is_some_and(|buf| {
+                        buf.retain(|frame| !self.is_buffered_effect_stream_with_id(frame, id)) > 0
+                    });
+                    if !removed_recorded && !removed_buffered {
+                        all_cancelled = false;
+                    }
+                }
+                if all_cancelled {
+                    return true;
+                }
             }
         }
 
@@ -1345,12 +1426,15 @@ impl FrameRecorder {
         msg: &Message,
         size: usize,
         envelope: Option<&RpcEnvelope>,
+        clear_in_flight: bool,
     ) -> ObserveOutcome {
         if let Some(env) = envelope
             && env.kind.as_deref() == Some("Interrupt")
             && let Some(id) = env.request_id.as_deref()
         {
-            self.remove_in_flight(id);
+            if clear_in_flight {
+                self.remove_in_flight(id);
+            }
             if self.effect_streams && self.forget_rpc_id(id) {
                 return ObserveOutcome::Unrecorded;
             }
@@ -1442,7 +1526,7 @@ impl FrameRecorder {
                 } else {
                     None
                 };
-                let outcome = self.observe_with_envelope(msg, size, envelope.as_ref());
+                let outcome = self.observe_with_envelope(msg, size, envelope.as_ref(), true);
                 if outcome != ObserveOutcome::Ignored {
                     return Ok((outcome, PendingRpcEvents::default()));
                 }
@@ -1453,7 +1537,7 @@ impl FrameRecorder {
                 }
                 return Ok((ObserveOutcome::Ignored, PendingRpcEvents::default()));
             }
-            let outcome = self.observe_with_envelope(msg, size, None);
+            let outcome = self.observe_with_envelope(msg, size, None, true);
             if outcome != ObserveOutcome::Ignored {
                 return Ok((outcome, PendingRpcEvents::default()));
             }
@@ -1463,6 +1547,10 @@ impl FrameRecorder {
                     for id in std::mem::take(&mut pending.removed) {
                         self.remove_in_flight(&id);
                     }
+                }
+                let batch_outcome = self.observe_batched_interrupts_in_msg(msg, false);
+                if pending.is_empty() {
+                    return Ok((batch_outcome, pending));
                 }
                 return Ok((ObserveOutcome::Ignored, pending));
             }
@@ -1477,6 +1565,9 @@ impl FrameRecorder {
         let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
         if let Some(val) = parsed_value.as_ref() {
             self.clear_in_flight_interrupts(val);
+            if self.effect_streams && val.is_array() {
+                let _ = self.forget_rpc_batch(val);
+            }
         }
         let outcome = self.observe_with_value(msg, size, parsed_obj);
         if outcome != ObserveOutcome::Ignored {
@@ -1538,11 +1629,24 @@ impl FrameRecorder {
     }
 
     pub fn observe(&mut self, msg: &Message) -> ObserveOutcome {
+        self.observe_inner(msg, true)
+    }
+
+    /// Observes a confirmed client frame for subscription recording/unrecording without clearing
+    /// `in_flight_requests` on `Interrupt`s (used when non-subscription RPC `Request`/`Interrupt`
+    /// tracking was already applied in client order at enqueue time).
+    pub fn observe_subscriptions_only(&mut self, msg: &Message) -> ObserveOutcome {
+        self.observe_inner(msg, false)
+    }
+
+    fn observe_inner(&mut self, msg: &Message, clear_in_flight: bool) -> ObserveOutcome {
         if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
             return ObserveOutcome::Ignored;
         }
         if self.record_matchers.is_empty() && self.unrecord_matchers.is_empty() {
-            self.clear_in_flight_interrupts_in_msg(msg);
+            if clear_in_flight {
+                self.clear_in_flight_interrupts_in_msg(msg);
+            }
             return ObserveOutcome::Ignored;
         }
 
@@ -1550,7 +1654,9 @@ impl FrameRecorder {
         // Reject oversized frames before JSON parsing so a huge frame cannot cause
         // unbounded parser allocations or memory spikes.
         if self.max_recorded_bytes == 0 || size > self.max_recorded_bytes {
-            self.clear_in_flight_interrupts_in_msg(msg);
+            if clear_in_flight {
+                self.clear_in_flight_interrupts_in_msg(msg);
+            }
             return ObserveOutcome::Ignored;
         }
 
@@ -1562,7 +1668,8 @@ impl FrameRecorder {
             if let (Message::Text(text), Some(b'{')) = (msg, trimmed_first) {
                 let needs_parse = self.effect_streams
                     || self.key_path.is_some()
-                    || (!self.in_flight_requests.is_empty()
+                    || (clear_in_flight
+                        && !self.in_flight_requests.is_empty()
                         && (text.contains('\\')
                             || (text.contains("\"_tag\"") && text.contains("\"Interrupt\""))));
                 let envelope = if needs_parse {
@@ -1570,12 +1677,15 @@ impl FrameRecorder {
                 } else {
                     None
                 };
-                return self.observe_with_envelope(msg, size, envelope.as_ref());
+                return self.observe_with_envelope(msg, size, envelope.as_ref(), clear_in_flight);
             }
             if trimmed_first == Some(b'[') {
-                self.clear_in_flight_interrupts_in_msg(msg);
+                let batch_outcome = self.observe_batched_interrupts_in_msg(msg, clear_in_flight);
+                if batch_outcome != ObserveOutcome::Ignored {
+                    return batch_outcome;
+                }
             }
-            return self.observe_with_envelope(msg, size, None);
+            return self.observe_with_envelope(msg, size, None, clear_in_flight);
         }
 
         let parsed_value = match msg {
@@ -1583,7 +1693,12 @@ impl FrameRecorder {
             _ => None,
         };
         if let Some(val) = parsed_value.as_ref() {
-            self.clear_in_flight_interrupts(val);
+            if clear_in_flight {
+                self.clear_in_flight_interrupts(val);
+            }
+            if self.effect_streams && val.is_array() && self.forget_rpc_batch(val) {
+                return ObserveOutcome::Unrecorded;
+            }
         }
         let parsed_obj = parsed_value.as_ref().filter(|v| v.is_object());
         self.observe_with_value(msg, size, parsed_obj)
