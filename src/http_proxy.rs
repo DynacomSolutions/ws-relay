@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::config::{HoldCacheConfig, RuntimeConfig, WsTicketMintConfig};
+use crate::config::{HoldCacheConfig, RuntimeConfig, UpstreamTarget, WsTicketMintConfig};
 use crate::hold_cache::{
     CachedResponse, HoldCacheKey, HoldCacheStore, RefreshOutcome, RefreshRole,
     filter_options_cache_headers,
@@ -42,18 +42,28 @@ pub const DEFAULT_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// treating the socket as dead/blackholed and retrying on a fresh connection.
 const POOLED_SEND_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum time for a single upstream HTTP TCP connect / HTTP/1.1 handshake attempt before timing
+/// out and retrying (re-resolving handover routes on the next attempt). Prevents a blackholed
+/// pod IP from consuming the entire reconnect window instead of failing over.
+const HTTP_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+
 fn pooled_header_wait_timeout(remaining: Duration) -> Duration {
     let half = remaining / 2;
     let budget = if half.is_zero() { remaining } else { half };
     POOLED_SEND_HEADER_TIMEOUT.min(budget)
 }
 
+fn target_pool_key(target: &UpstreamTarget) -> String {
+    format!("{}:{}", target.host.to_ascii_lowercase(), target.port)
+}
+
 struct PooledSender {
+    target_key: String,
     sender: SendRequest<ProxyBody>,
     idle_since: Instant,
 }
 
-/// Lightweight HTTP/1.1 keep-alive connection pool for a single upstream target.
+/// Lightweight HTTP/1.1 keep-alive connection pool keyed by upstream `(host, port)` target.
 #[derive(Debug)]
 pub struct UpstreamHttpPool {
     max_idle: usize,
@@ -64,6 +74,7 @@ pub struct UpstreamHttpPool {
 impl std::fmt::Debug for PooledSender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PooledSender")
+            .field("target_key", &self.target_key)
             .field("idle_since", &self.idle_since)
             .finish()
     }
@@ -88,22 +99,19 @@ impl UpstreamHttpPool {
         self.idle.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    fn checkout(&self) -> Option<SendRequest<ProxyBody>> {
+    fn checkout(&self, target_key: &str) -> Option<SendRequest<ProxyBody>> {
         let now = Instant::now();
         let mut guard = self.idle.lock().ok()?;
-        while let Some(entry) = guard.pop() {
-            if now.duration_since(entry.idle_since) > self.idle_timeout {
-                continue;
-            }
-            if entry.sender.is_closed() || !entry.sender.is_ready() {
-                continue;
-            }
-            return Some(entry.sender);
-        }
-        None
+        guard.retain(|entry| {
+            now.duration_since(entry.idle_since) <= self.idle_timeout && !entry.sender.is_closed()
+        });
+        let pos = guard
+            .iter()
+            .rposition(|entry| entry.target_key == target_key && entry.sender.is_ready())?;
+        Some(guard.remove(pos).sender)
     }
 
-    fn checkin(&self, sender: SendRequest<ProxyBody>) {
+    fn checkin(&self, target_key: String, sender: SendRequest<ProxyBody>) {
         if self.max_idle == 0 || sender.is_closed() {
             return;
         }
@@ -117,6 +125,7 @@ impl UpstreamHttpPool {
                 guard.remove(0);
             }
             guard.push(PooledSender {
+                target_key,
                 sender,
                 idle_since: now,
             });
@@ -129,26 +138,36 @@ impl UpstreamHttpPool {
 struct PooledResponseBody<B> {
     inner: B,
     pool: Option<Arc<UpstreamHttpPool>>,
+    target_key: Option<String>,
     sender: Option<SendRequest<ProxyBody>>,
 }
 
 impl<B> PooledResponseBody<B> {
-    fn new(inner: B, pool: Arc<UpstreamHttpPool>, sender: SendRequest<ProxyBody>) -> Self {
+    fn new(
+        inner: B,
+        pool: Arc<UpstreamHttpPool>,
+        target_key: String,
+        sender: SendRequest<ProxyBody>,
+    ) -> Self {
         Self {
             inner,
             pool: Some(pool),
+            target_key: Some(target_key),
             sender: Some(sender),
         }
     }
 
     fn return_sender(&mut self) {
-        if let (Some(pool), Some(sender)) = (self.pool.take(), self.sender.take()) {
-            pool.checkin(sender);
+        if let (Some(pool), Some(target_key), Some(sender)) =
+            (self.pool.take(), self.target_key.take(), self.sender.take())
+        {
+            pool.checkin(target_key, sender);
         }
     }
 
     fn discard_sender(&mut self) {
         self.pool.take();
+        self.target_key.take();
         self.sender.take();
     }
 }
@@ -238,24 +257,29 @@ fn bytes_proxy_body(bytes: Bytes) -> ProxyBody {
     Full::new(bytes).map_err(|never| match never {}).boxed()
 }
 
-fn finish_buffered_sender(pool: &Arc<UpstreamHttpPool>, sender: SendRequest<ProxyBody>) {
-    pool.checkin(sender);
+fn finish_buffered_sender(
+    pool: &Arc<UpstreamHttpPool>,
+    target_key: String,
+    sender: SendRequest<ProxyBody>,
+) {
+    pool.checkin(target_key, sender);
 }
 
 fn wrap_streaming_response(
     resp: Response<Incoming>,
     pool: Arc<UpstreamHttpPool>,
+    target_key: String,
     sender: SendRequest<ProxyBody>,
 ) -> Response<ProxyBody> {
     let (mut resp_parts, resp_body) = resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
     if resp_body.is_end_stream() {
-        pool.checkin(sender);
+        pool.checkin(target_key, sender);
         Response::from_parts(resp_parts, resp_body.boxed())
     } else {
         Response::from_parts(
             resp_parts,
-            PooledResponseBody::new(resp_body, pool, sender).boxed(),
+            PooledResponseBody::new(resp_body, pool, target_key, sender).boxed(),
         )
     }
 }
@@ -421,11 +445,17 @@ pub(crate) async fn handle_readyz(
     let probe = tokio::time::timeout(Duration::from_secs(2), async {
         // Always probe upstream on a fresh connection so stale idle keep-alive sockets never
         // trigger false 503 readiness flaps against a healthy upstream.
-        let mut sender = connect_http_upstream_fresh(config, deadline, shutdown.clone()).await?;
+        let (mut sender, target) = connect_http_upstream_fresh_for(
+            config,
+            || config.handover_router.active_target(),
+            deadline,
+            shutdown.clone(),
+        )
+        .await?;
         let probe_req = Request::builder()
             .method(Method::GET)
             .uri(ready_path.as_str())
-            .header(HOST, config.upstream.authority.as_str())
+            .header(HOST, target.authority.as_str())
             .header(http::header::CONNECTION, "close")
             .body(empty_proxy_body())
             .map_err(|e| e.to_string())?;
@@ -466,7 +496,15 @@ async fn proxy_http_streaming(
     metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
 
     let (mut parts, body) = req.into_parts();
-    sanitize_request_headers(&mut parts.headers, &config.upstream.authority, peer_addr);
+    let thread_id = crate::handover_routes::extract_thread_id_from_http(&parts.headers, &parts.uri);
+    let initial_target = config
+        .handover_router
+        .resolve_for_thread(thread_id.as_deref());
+    let had_incoming_host = parts
+        .headers
+        .get(HOST)
+        .is_some_and(|v| !v.as_bytes().iter().all(|b| b.is_ascii_whitespace()));
+    sanitize_request_headers(&mut parts.headers, &initial_target.authority, peer_addr);
 
     let path_and_query = parts
         .uri
@@ -491,6 +529,8 @@ async fn proxy_http_streaming(
     {
         return proxy_hold_cached_http(
             parts,
+            thread_id,
+            had_incoming_host,
             cache_key,
             Arc::clone(&config),
             hc_cfg.clone(),
@@ -515,6 +555,8 @@ async fn proxy_http_streaming(
         return proxy_ws_ticket_mint_http(
             parts,
             body,
+            thread_id.as_deref(),
+            had_incoming_host,
             &config,
             mint_cfg,
             store,
@@ -536,6 +578,8 @@ async fn proxy_http_streaming(
         return proxy_idempotent_http(
             parts,
             body,
+            thread_id.as_deref(),
+            had_incoming_host,
             &config,
             &metrics,
             &http_pool,
@@ -552,17 +596,31 @@ async fn proxy_http_streaming(
     // we do not blindly replay the request.
     let redacted_uri = redact_uri(&parts.uri);
     let deadline = Instant::now() + config.reconnect_timeout;
-    let mut sender = match connect_http_upstream_fresh(&config, deadline, shutdown.clone()).await {
-        Ok(sender) => sender,
+    let (mut sender, target) = match connect_http_upstream_fresh_for(
+        &config,
+        || {
+            config
+                .handover_router
+                .resolve_for_thread(thread_id.as_deref())
+        },
+        deadline,
+        shutdown.clone(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+            warn!(error = %err, upstream = %initial_target.authority, uri = %redacted_uri, "upstream HTTP connect failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
             );
         }
     };
+    if !had_incoming_host && let Ok(host_val) = HeaderValue::from_str(&target.authority) {
+        parts.headers.insert(HOST, host_val);
+    }
 
     let upstream_req = Request::from_parts(parts, body.boxed());
     match sender.send_request(upstream_req).await {
@@ -573,7 +631,7 @@ async fn proxy_http_streaming(
         }
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed");
+            warn!(error = %err, upstream = %target.authority, uri = %redacted_uri, "upstream HTTP request failed");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
@@ -603,13 +661,15 @@ impl std::fmt::Display for RemintError {
 }
 
 /// Calls the configured upstream mint endpoint once using the stored session credential to obtain
-/// a fresh short-lived WebSocket ticket. Never logs credentials or ticket values.
+/// a fresh short-lived WebSocket ticket against the exact resolved `target` that the WebSocket
+/// upgrade will connect to. Never logs credentials or ticket values.
 pub async fn remint_ws_ticket_once(
     config: &RuntimeConfig,
+    target: &UpstreamTarget,
     mint_cfg: &WsTicketMintConfig,
     credential: &MintCredential,
 ) -> Result<String, RemintError> {
-    let addr = config.upstream.socket_addr_string();
+    let addr = target.socket_addr_string();
     let stream = TcpStream::connect(&addr)
         .await
         .map_err(|err| RemintError::Connect(format!("tcp connect to {addr} failed: {err}")))?;
@@ -630,7 +690,7 @@ pub async fn remint_ws_ticket_once(
 
     if let Some(ref host) = credential.host {
         req_builder = req_builder.header(HOST, host.clone());
-    } else if let Ok(host_val) = HeaderValue::from_str(&config.upstream.authority) {
+    } else if let Ok(host_val) = HeaderValue::from_str(&target.authority) {
         req_builder = req_builder.header(HOST, host_val);
     }
     if let Some(ref xfh) = credential.x_forwarded_host {
@@ -713,6 +773,8 @@ pub async fn remint_ws_ticket_once(
 async fn proxy_ws_ticket_mint_http(
     parts: http::request::Parts,
     body: Incoming,
+    thread_id: Option<&str>,
+    had_incoming_host: bool,
     config: &RuntimeConfig,
     mint_cfg: &WsTicketMintConfig,
     store: &WsTicketStore,
@@ -780,11 +842,22 @@ async fn proxy_ws_ticket_mint_http(
         MintCredential::from_http_request(&parts.uri, &parts.headers, body_bytes.clone());
 
     let deadline = Instant::now() + config.reconnect_timeout;
-    let mut sender = match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
-        Ok(sender) => sender,
+    let (mut sender, target) = match connect_http_upstream_fresh_for(
+        config,
+        || config.handover_router.resolve_for_thread(thread_id),
+        deadline,
+        shutdown.clone(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+            let target_auth = config
+                .handover_router
+                .resolve_for_thread(thread_id)
+                .authority;
+            warn!(error = %err, upstream = %target_auth, uri = %redacted_uri, "upstream HTTP connect failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -798,6 +871,9 @@ async fn proxy_ws_ticket_mint_http(
         .version(parts.version);
     if let Some(headers) = req_builder.headers_mut() {
         *headers = parts.headers.clone();
+        if !had_incoming_host && let Ok(host_val) = HeaderValue::from_str(&target.authority) {
+            headers.insert(HOST, host_val);
+        }
         // Ask upstream for an uncompressed JSON response so ws-relay can inspect the ticket
         // payload without mutating client semantics.
         headers.insert(
@@ -820,7 +896,7 @@ async fn proxy_ws_ticket_mint_http(
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-        warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream ws-ticket mint request timed out");
+        warn!(upstream = %target.authority, uri = %redacted_uri, "upstream ws-ticket mint request timed out");
         return text_response(
             StatusCode::BAD_GATEWAY,
             "upstream unavailable\n".to_string(),
@@ -831,7 +907,7 @@ async fn proxy_ws_ticket_mint_http(
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request failed");
+            warn!(error = %err, upstream = %target.authority, uri = %redacted_uri, "upstream HTTP request failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
@@ -839,7 +915,7 @@ async fn proxy_ws_ticket_mint_http(
         }
         Err(_) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP request timed out");
+            warn!(upstream = %target.authority, uri = %redacted_uri, "upstream HTTP request timed out");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream request error\n".to_string(),
@@ -1101,6 +1177,8 @@ enum LiveHoldOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn fetch_hold_cached_live(
     parts: http::request::Parts,
+    thread_id: Option<&str>,
+    had_incoming_host: bool,
     cache_key: HoldCacheKey,
     config: &RuntimeConfig,
     hc_cfg: &HoldCacheConfig,
@@ -1127,9 +1205,16 @@ async fn fetch_hold_cached_live(
             break;
         }
 
-        let (mut sender, reused) = if force_fresh {
-            match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
-                Ok(sender) => (sender, false),
+        let (mut sender, target, reused) = if force_fresh {
+            match connect_http_upstream_fresh_for(
+                config,
+                || config.handover_router.resolve_for_thread(thread_id),
+                deadline,
+                shutdown.clone(),
+            )
+            .await
+            {
+                Ok((sender, target)) => (sender, target, false),
                 Err(err) => {
                     if *shutdown.borrow() {
                         return LiveHoldOutcome::UpstreamFailed("relay shutting down".to_string());
@@ -1139,9 +1224,16 @@ async fn fetch_hold_cached_live(
                 }
             }
         } else {
-            match connect_http_upstream_pooled(config, http_pool, deadline, shutdown.clone()).await
+            match connect_http_upstream_pooled_for(
+                config,
+                http_pool,
+                || config.handover_router.resolve_for_thread(thread_id),
+                deadline,
+                shutdown.clone(),
+            )
+            .await
             {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(err) => {
                     if *shutdown.borrow() {
                         return LiveHoldOutcome::UpstreamFailed("relay shutting down".to_string());
@@ -1151,6 +1243,7 @@ async fn fetch_hold_cached_live(
                 }
             }
         };
+        let pool_key = target_pool_key(&target);
         saw_connect_success = true;
         if let Some(flag) = connected {
             flag.store(true, Ordering::Release);
@@ -1162,6 +1255,9 @@ async fn fetch_hold_cached_live(
             .version(parts.version);
         if let Some(headers) = req_builder.headers_mut() {
             *headers = parts.headers.clone();
+            if !had_incoming_host && let Ok(host_val) = HeaderValue::from_str(&target.authority) {
+                headers.insert(HOST, host_val);
+            }
             if matches!(parts.method, Method::GET | Method::OPTIONS) {
                 // Request uncompressed identity encoding so cached payloads are safe to serve to
                 // any subsequent client regardless of its Accept-Encoding header.
@@ -1208,7 +1304,7 @@ async fn fetch_hold_cached_live(
                 );
                 if matches!(parts.method, Method::GET | Method::OPTIONS) && cacheable {
                     if resp_parts.status == StatusCode::NO_CONTENT {
-                        finish_buffered_sender(http_pool, sender);
+                        finish_buffered_sender(http_pool, pool_key, sender);
                         let mut cached_headers = filter_options_cache_headers(&resp_parts.headers);
                         HoldCacheStore::normalize_content_length(
                             &mut cached_headers,
@@ -1239,6 +1335,7 @@ async fn fetch_hold_cached_live(
                             response: wrap_streaming_response(
                                 Response::from_parts(resp_parts, resp_body),
                                 Arc::clone(http_pool),
+                                pool_key,
                                 sender,
                             ),
                             cached: None,
@@ -1257,7 +1354,7 @@ async fn fetch_hold_cached_live(
                     .await
                     {
                         Ok(Ok(BodyOrStream::Complete(resp_bytes))) => {
-                            finish_buffered_sender(http_pool, sender);
+                            finish_buffered_sender(http_pool, pool_key, sender);
                             HoldCacheStore::normalize_content_length(
                                 &mut resp_parts.headers,
                                 resp_parts.status,
@@ -1306,8 +1403,12 @@ async fn fetch_hold_cached_live(
                                 "upstream hold-cache response exceeded size cap; streaming through"
                             );
                             let stream = PrefixThenBody::new(prefix, first_overflow, rest);
-                            let pooled =
-                                PooledResponseBody::new(stream, Arc::clone(http_pool), sender);
+                            let pooled = PooledResponseBody::new(
+                                stream,
+                                Arc::clone(http_pool),
+                                pool_key,
+                                sender,
+                            );
                             return LiveHoldOutcome::Response {
                                 response: Response::from_parts(resp_parts, pooled.boxed()),
                                 cached: None,
@@ -1332,6 +1433,7 @@ async fn fetch_hold_cached_live(
                         response: wrap_streaming_response(
                             Response::from_parts(resp_parts, resp_body),
                             Arc::clone(http_pool),
+                            pool_key,
                             sender,
                         ),
                         cached: None,
@@ -1421,6 +1523,8 @@ fn build_hold_stale_response(method: &Method, entry: CachedResponse) -> Response
 #[allow(clippy::too_many_arguments)]
 async fn proxy_hold_cached_http(
     parts: http::request::Parts,
+    thread_id: Option<String>,
+    had_incoming_host: bool,
     cache_key: HoldCacheKey,
     config: Arc<RuntimeConfig>,
     hc_cfg: HoldCacheConfig,
@@ -1449,9 +1553,12 @@ async fn proxy_hold_cached_http(
                 let bg_shutdown = shutdown.clone();
                 let bg_cache_key = cache_key.clone();
                 let bg_uri = redacted_uri.clone();
+                let bg_thread_id = thread_id.clone();
                 let task = tokio::spawn(async move {
                     let outcome = fetch_hold_cached_live(
                         parts,
+                        bg_thread_id.as_deref(),
+                        had_incoming_host,
                         bg_cache_key,
                         &bg_config,
                         &bg_hc_cfg,
@@ -1572,6 +1679,8 @@ async fn proxy_hold_cached_http(
                         // remaining fallback budget rather than serving stale data.
                         match fetch_hold_cached_live(
                             parts,
+                            thread_id.as_deref(),
+                            had_incoming_host,
                             cache_key,
                             &config,
                             &hc_cfg,
@@ -1644,6 +1753,8 @@ async fn proxy_hold_cached_http(
 
     match fetch_hold_cached_live(
         parts,
+        thread_id.as_deref(),
+        had_incoming_host,
         cache_key,
         &config,
         &hc_cfg,
@@ -1658,7 +1769,11 @@ async fn proxy_hold_cached_http(
         LiveHoldOutcome::Response { response, .. } => response,
         LiveHoldOutcome::ConnectFailed(err) | LiveHoldOutcome::UpstreamFailed(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream hold-cache HTTP request failed");
+            let target_auth = config
+                .handover_router
+                .resolve_for_thread(thread_id.as_deref())
+                .authority;
+            warn!(error = %err, upstream = %target_auth, uri = %redacted_uri, "upstream hold-cache HTTP request failed");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -1667,9 +1782,12 @@ async fn proxy_hold_cached_http(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_idempotent_http(
     parts: http::request::Parts,
     body: Incoming,
+    thread_id: Option<&str>,
+    had_incoming_host: bool,
     config: &RuntimeConfig,
     metrics: &Metrics,
     http_pool: &Arc<UpstreamHttpPool>,
@@ -1747,19 +1865,34 @@ async fn proxy_idempotent_http(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP handover retry timed out");
+            let target_auth = config
+                .handover_router
+                .resolve_for_thread(thread_id)
+                .authority;
+            warn!(upstream = %target_auth, uri = %redacted_uri, "upstream HTTP handover retry timed out");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
             );
         }
 
-        let (mut sender, reused) = if force_fresh {
-            match connect_http_upstream_fresh(config, deadline, shutdown.clone()).await {
-                Ok(sender) => (sender, false),
+        let (mut sender, target, reused) = if force_fresh {
+            match connect_http_upstream_fresh_for(
+                config,
+                || config.handover_router.resolve_for_thread(thread_id),
+                deadline,
+                shutdown.clone(),
+            )
+            .await
+            {
+                Ok((sender, target)) => (sender, target, false),
                 Err(err) => {
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+                    let target_auth = config
+                        .handover_router
+                        .resolve_for_thread(thread_id)
+                        .authority;
+                    warn!(error = %err, upstream = %target_auth, uri = %redacted_uri, "upstream HTTP connect failed");
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream unavailable\n".to_string(),
@@ -1767,12 +1900,23 @@ async fn proxy_idempotent_http(
                 }
             }
         } else {
-            match connect_http_upstream_pooled(config, http_pool, deadline, shutdown.clone()).await
+            match connect_http_upstream_pooled_for(
+                config,
+                http_pool,
+                || config.handover_router.resolve_for_thread(thread_id),
+                deadline,
+                shutdown.clone(),
+            )
+            .await
             {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(err) => {
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP connect failed");
+                    let target_auth = config
+                        .handover_router
+                        .resolve_for_thread(thread_id)
+                        .authority;
+                    warn!(error = %err, upstream = %target_auth, uri = %redacted_uri, "upstream HTTP connect failed");
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream unavailable\n".to_string(),
@@ -1780,6 +1924,7 @@ async fn proxy_idempotent_http(
                 }
             }
         };
+        let pool_key = target_pool_key(&target);
 
         let mut req_builder = Request::builder()
             .method(parts.method.clone())
@@ -1787,6 +1932,9 @@ async fn proxy_idempotent_http(
             .version(parts.version);
         if let Some(headers) = req_builder.headers_mut() {
             *headers = parts.headers.clone();
+            if !had_incoming_host && let Ok(host_val) = HeaderValue::from_str(&target.authority) {
+                headers.insert(HOST, host_val);
+            }
         }
         let upstream_req = match req_builder.body(bytes_proxy_body(body_bytes.clone())) {
             Ok(req) => req,
@@ -1803,7 +1951,7 @@ async fn proxy_idempotent_http(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP handover retry timed out");
+            warn!(upstream = %target.authority, uri = %redacted_uri, "upstream HTTP handover retry timed out");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -1817,7 +1965,7 @@ async fn proxy_idempotent_http(
         };
         match tokio::time::timeout(send_timeout, sender.send_request(upstream_req)).await {
             Ok(Ok(resp)) => {
-                return wrap_streaming_response(resp, Arc::clone(http_pool), sender);
+                return wrap_streaming_response(resp, Arc::clone(http_pool), pool_key, sender);
             }
             Ok(Err(err)) => {
                 // Retry immediately on a fresh connection when a pooled keep-alive socket was
@@ -1832,7 +1980,7 @@ async fn proxy_idempotent_http(
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         error = %err,
-                        upstream = %config.upstream.authority,
+                        upstream = %target.authority,
                         uri = %redacted_uri,
                         attempts = send_attempts,
                         "upstream HTTP request failed after retries"
@@ -1864,7 +2012,7 @@ async fn proxy_idempotent_http(
                 }
                 metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    upstream = %config.upstream.authority,
+                    upstream = %target.authority,
                     uri = %redacted_uri,
                     attempts = send_attempts + 1,
                     "upstream HTTP request timed out"
@@ -1878,39 +2026,60 @@ async fn proxy_idempotent_http(
     }
 }
 
-async fn connect_http_upstream_pooled(
+async fn connect_http_upstream_pooled_for<F>(
     config: &RuntimeConfig,
     http_pool: &Arc<UpstreamHttpPool>,
+    resolve_target: F,
     deadline: Instant,
     shutdown: watch::Receiver<bool>,
-) -> Result<(SendRequest<ProxyBody>, bool), String> {
-    if let Some(sender) = http_pool.checkout() {
-        return Ok((sender, true));
+) -> Result<(SendRequest<ProxyBody>, UpstreamTarget, bool), String>
+where
+    F: Fn() -> UpstreamTarget,
+{
+    let target = resolve_target();
+    let pool_key = target_pool_key(&target);
+    if let Some(sender) = http_pool.checkout(&pool_key) {
+        return Ok((sender, target, true));
     }
-    let sender = connect_http_upstream_fresh(config, deadline, shutdown).await?;
-    Ok((sender, false))
+    let (sender, connected_target) =
+        connect_http_upstream_fresh_for(config, resolve_target, deadline, shutdown).await?;
+    Ok((sender, connected_target, false))
 }
 
-async fn connect_http_upstream_fresh(
+async fn connect_http_upstream_fresh_for<F>(
     config: &RuntimeConfig,
+    resolve_target: F,
     deadline: Instant,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<SendRequest<ProxyBody>, String> {
-    let addr = config.upstream.socket_addr_string();
+) -> Result<(SendRequest<ProxyBody>, UpstreamTarget), String>
+where
+    F: Fn() -> UpstreamTarget,
+{
     let mut delay = config.reconnect_initial;
 
     loop {
         if *shutdown.borrow() {
             return Err("relay shutting down".to_string());
         }
+        let target = resolve_target();
+        let addr = target.socket_addr_string();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!("tcp connect to {addr} timed out"));
         }
-        let last_err = match tokio::time::timeout(remaining, TcpStream::connect(&addr)).await {
+        let attempt_timeout = remaining.min(HTTP_CONNECT_ATTEMPT_TIMEOUT);
+        let connect_res = tokio::select! {
+            res = tokio::time::timeout(attempt_timeout, TcpStream::connect(&addr)) => res,
+            _ = wait_for_shutdown(&mut shutdown) => {
+                return Err("relay shutting down".to_string());
+            }
+        };
+        let last_err = match connect_res {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                let handshake_remaining = deadline.saturating_duration_since(Instant::now());
+                let handshake_remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(HTTP_CONNECT_ATTEMPT_TIMEOUT);
                 if handshake_remaining.is_zero() {
                     return Err("http1 handshake timed out".to_string());
                 }
@@ -1924,14 +2093,14 @@ async fn connect_http_upstream_fresh(
                         tokio::spawn(async move {
                             let _ = conn.await;
                         });
-                        return Ok(sender);
+                        return Ok((sender, target));
                     }
                     Ok(Err(err)) => format!("http1 handshake failed: {err}"),
-                    Err(_) => return Err("http1 handshake timed out".to_string()),
+                    Err(_) => "http1 handshake timed out".to_string(),
                 }
             }
             Ok(Err(err)) => format!("tcp connect to {addr} failed: {err}"),
-            Err(_) => return Err(format!("tcp connect to {addr} timed out")),
+            Err(_) => format!("tcp connect to {addr} timed out"),
         };
 
         let now = Instant::now();
@@ -2482,12 +2651,26 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
 
         let expired_deadline = Instant::now();
-        let res = connect_http_upstream_pooled(&cfg, &pool, expired_deadline, rx.clone()).await;
+        let res = connect_http_upstream_pooled_for(
+            &cfg,
+            &pool,
+            || cfg.handover_router.active_target(),
+            expired_deadline,
+            rx.clone(),
+        )
+        .await;
         assert!(res.is_err());
 
         let short_deadline = Instant::now() + Duration::from_millis(60);
         let start = Instant::now();
-        let res = connect_http_upstream_pooled(&cfg, &pool, short_deadline, rx).await;
+        let res = connect_http_upstream_pooled_for(
+            &cfg,
+            &pool,
+            || cfg.handover_router.active_target(),
+            short_deadline,
+            rx,
+        )
+        .await;
         assert!(res.is_err());
         assert!(
             start.elapsed() < Duration::from_millis(400),

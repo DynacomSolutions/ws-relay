@@ -321,10 +321,22 @@ pub struct Config {
         default_value_t = 256
     )]
     pub hold_cache_max_options_entries: usize,
+
+    /// Optional URL of `t3-init`'s `/handover-routes` endpoint for instant blue-green cutover
+    /// with active-thread pinning (for example `http://t3-hq.t3-cluster.svc.cluster.local:3774/handover-routes`).
+    /// When set, new connections, MCP requests, and unpinned threads cut over immediately to
+    /// `activeTarget` (Pod B), while threads listed in `pinnedThreads` stay pinned to their
+    /// draining pod (Pod A) until each turn completes.
+    #[arg(long, env = "WS_RELAY_HANDOVER_ROUTES_URL")]
+    pub handover_routes_url: Option<String>,
+
+    /// Poll interval in milliseconds for `--handover-routes-url`.
+    #[arg(long, env = "WS_RELAY_HANDOVER_ROUTES_POLL_MS", default_value_t = 500)]
+    pub handover_routes_poll_ms: u64,
 }
 
 /// Parsed upstream connection details.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamTarget {
     pub host: String,
     pub port: u16,
@@ -367,6 +379,83 @@ impl UpstreamTarget {
 
     pub fn socket_addr_string(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Parses a strict `http://` target URL (requiring an explicit `http` scheme and non-empty
+    /// host). Used for `--handover-routes-url` and `/handover-routes` JSON targets.
+    pub fn parse_http(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("HTTP target URL cannot be empty".to_string());
+        }
+        let uri: Uri = trimmed
+            .parse()
+            .map_err(|err| format!("invalid HTTP URL '{trimmed}': {err}"))?;
+        match uri.scheme_str() {
+            Some("http") => {}
+            Some(other) => {
+                return Err(format!(
+                    "unsupported HTTP URL scheme '{other}' in '{trimmed}': expected http://"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "HTTP URL '{trimmed}' must include an explicit http:// scheme"
+                ));
+            }
+        }
+        let authority = uri
+            .authority()
+            .ok_or_else(|| format!("HTTP URL '{trimmed}' is missing a host"))?;
+        let host = authority.host().to_string();
+        if host.is_empty() {
+            return Err(format!("HTTP URL '{trimmed}' is missing a host"));
+        }
+        let raw_authority = authority.as_str();
+        if raw_authority.contains('@') {
+            return Err(format!("HTTP URL '{trimmed}' must not contain userinfo"));
+        }
+        let raw_port = if let Some(rest) = raw_authority.strip_prefix('[') {
+            let close = rest
+                .find(']')
+                .ok_or_else(|| format!("invalid IPv6 host in HTTP URL '{trimmed}'"))?;
+            let after = &rest[close + 1..];
+            if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err(format!("invalid authority in HTTP URL '{trimmed}'"));
+            }
+        } else {
+            raw_authority.split_once(':').map(|(_, p)| p)
+        };
+        let port = match raw_port {
+            Some(port_str) => {
+                if port_str.is_empty() {
+                    return Err(format!("empty port in HTTP URL '{trimmed}'"));
+                }
+                let port: u16 = port_str.parse().map_err(|err| {
+                    format!("invalid port '{port_str}' in HTTP URL '{trimmed}': {err}")
+                })?;
+                if port == 0 {
+                    return Err(format!("invalid port 0 in HTTP URL '{trimmed}'"));
+                }
+                port
+            }
+            None => 80,
+        };
+        let authority_str = if port == 80 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        Ok(Self {
+            host,
+            port,
+            authority: authority_str,
+            ws_scheme: "ws",
+        })
     }
 
     pub fn ws_uri(&self, path_and_query: &str) -> String {
@@ -456,6 +545,9 @@ pub struct RuntimeConfig {
     pub app_ping_pong: Option<AppPingPongConfig>,
     pub ws_ticket_mint: Option<WsTicketMintConfig>,
     pub hold_cache: Option<HoldCacheConfig>,
+    pub handover_routes_url: Option<String>,
+    pub handover_routes_poll_interval: Duration,
+    pub handover_router: std::sync::Arc<crate::handover_routes::HandoverRouter>,
 }
 
 impl RuntimeConfig {
@@ -653,6 +745,28 @@ impl RuntimeConfig {
             return Err("--tcp-keepalive-interval-secs must be greater than 0".into());
         }
 
+        if cfg.handover_routes_poll_ms == 0 {
+            return Err("--handover-routes-poll-ms must be greater than 0".into());
+        }
+
+        let handover_routes_url = cfg
+            .handover_routes_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref raw_url) = handover_routes_url {
+            UpstreamTarget::parse_http(raw_url)
+                .map_err(|err| format!("invalid --handover-routes-url: {err}"))?;
+        }
+        let handover_routes_poll_interval =
+            Duration::from_millis(cfg.handover_routes_poll_ms.max(100));
+        let handover_router = std::sync::Arc::new(crate::handover_routes::HandoverRouter::new(
+            upstream.clone(),
+            handover_routes_url.clone(),
+            handover_routes_poll_interval,
+        ));
+
         Ok(Self {
             upstream,
             record_matchers,
@@ -698,6 +812,9 @@ impl RuntimeConfig {
             app_ping_pong,
             ws_ticket_mint,
             hold_cache,
+            handover_routes_url,
+            handover_routes_poll_interval,
+            handover_router,
         })
     }
 }
@@ -1170,5 +1287,59 @@ mod tests {
             ),
             None
         ));
+    }
+
+    #[test]
+    fn m4_handover_routes_config_rejects_invalid_url_and_zero_poll_ms() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        // Valid http:// URLs succeed.
+        let ok_cfg = RuntimeConfig::from_config(&Config::parse_from(base.into_iter().chain([
+            "--handover-routes-url",
+            "http://127.0.0.1:3774/handover-routes",
+            "--handover-routes-poll-ms",
+            "250",
+        ])))
+        .unwrap();
+        assert_eq!(
+            ok_cfg.handover_routes_url.as_deref(),
+            Some("http://127.0.0.1:3774/handover-routes")
+        );
+        assert_eq!(
+            ok_cfg.handover_routes_poll_interval,
+            Duration::from_millis(250)
+        );
+
+        // Zero poll interval must be rejected at startup.
+        let zero_poll = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--handover-routes-poll-ms", "0"]),
+        ));
+        assert!(
+            zero_poll.is_err(),
+            "expected --handover-routes-poll-ms 0 to be rejected"
+        );
+
+        // Non-http schemes, missing host, or invalid URIs must be rejected at startup.
+        for bad_url in [
+            "https://127.0.0.1:3774/handover-routes",
+            "ws://127.0.0.1:3774/handover-routes",
+            "ftp://127.0.0.1:3774/handover-routes",
+            "127.0.0.1:3774/handover-routes",
+            "http:///handover-routes",
+            "http://",
+            "http://10.0.0.1:99999/handover-routes",
+            "http://10.0.0.1:abc/handover-routes",
+            "http://10.0.0.1:0/handover-routes",
+            "http://10.0.0.1:/handover-routes",
+            "not a valid uri",
+        ] {
+            let res = RuntimeConfig::from_config(&Config::parse_from(
+                base.into_iter().chain(["--handover-routes-url", bad_url]),
+            ));
+            assert!(
+                res.is_err(),
+                "expected invalid --handover-routes-url {bad_url:?} to be rejected"
+            );
+        }
     }
 }
