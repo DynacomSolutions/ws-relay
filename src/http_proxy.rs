@@ -42,6 +42,11 @@ pub const DEFAULT_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// treating the socket as dead/blackholed and retrying on a fresh connection.
 const POOLED_SEND_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum time for a single upstream HTTP TCP connect / HTTP/1.1 handshake attempt before timing
+/// out and retrying (re-resolving handover routes on the next attempt). Prevents a blackholed
+/// pod IP from consuming the entire reconnect window instead of failing over.
+const HTTP_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+
 fn pooled_header_wait_timeout(remaining: Duration) -> Duration {
     let half = remaining / 2;
     let budget = if half.is_zero() { remaining } else { half };
@@ -1764,7 +1769,11 @@ async fn proxy_hold_cached_http(
         LiveHoldOutcome::Response { response, .. } => response,
         LiveHoldOutcome::ConnectFailed(err) | LiveHoldOutcome::UpstreamFailed(err) => {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, upstream = %config.upstream.authority, uri = %redacted_uri, "upstream hold-cache HTTP request failed");
+            let target_auth = config
+                .handover_router
+                .resolve_for_thread(thread_id.as_deref())
+                .authority;
+            warn!(error = %err, upstream = %target_auth, uri = %redacted_uri, "upstream hold-cache HTTP request failed");
             text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -1856,7 +1865,11 @@ async fn proxy_idempotent_http(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
-            warn!(upstream = %config.upstream.authority, uri = %redacted_uri, "upstream HTTP handover retry timed out");
+            let target_auth = config
+                .handover_router
+                .resolve_for_thread(thread_id)
+                .authority;
+            warn!(upstream = %target_auth, uri = %redacted_uri, "upstream HTTP handover retry timed out");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream unavailable\n".to_string(),
@@ -1967,7 +1980,7 @@ async fn proxy_idempotent_http(
                     metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         error = %err,
-                        upstream = %config.upstream.authority,
+                        upstream = %target.authority,
                         uri = %redacted_uri,
                         attempts = send_attempts,
                         "upstream HTTP request failed after retries"
@@ -1999,7 +2012,7 @@ async fn proxy_idempotent_http(
                 }
                 metrics.http_errors_total.fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    upstream = %config.upstream.authority,
+                    upstream = %target.authority,
                     uri = %redacted_uri,
                     attempts = send_attempts + 1,
                     "upstream HTTP request timed out"
@@ -2054,10 +2067,19 @@ where
         if remaining.is_zero() {
             return Err(format!("tcp connect to {addr} timed out"));
         }
-        let last_err = match tokio::time::timeout(remaining, TcpStream::connect(&addr)).await {
+        let attempt_timeout = remaining.min(HTTP_CONNECT_ATTEMPT_TIMEOUT);
+        let connect_res = tokio::select! {
+            res = tokio::time::timeout(attempt_timeout, TcpStream::connect(&addr)) => res,
+            _ = wait_for_shutdown(&mut shutdown) => {
+                return Err("relay shutting down".to_string());
+            }
+        };
+        let last_err = match connect_res {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                let handshake_remaining = deadline.saturating_duration_since(Instant::now());
+                let handshake_remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(HTTP_CONNECT_ATTEMPT_TIMEOUT);
                 if handshake_remaining.is_zero() {
                     return Err("http1 handshake timed out".to_string());
                 }
@@ -2074,11 +2096,11 @@ where
                         return Ok((sender, target));
                     }
                     Ok(Err(err)) => format!("http1 handshake failed: {err}"),
-                    Err(_) => return Err("http1 handshake timed out".to_string()),
+                    Err(_) => "http1 handshake timed out".to_string(),
                 }
             }
             Ok(Err(err)) => format!("tcp connect to {addr} failed: {err}"),
-            Err(_) => return Err(format!("tcp connect to {addr} timed out")),
+            Err(_) => format!("tcp connect to {addr} timed out"),
         };
 
         let now = Instant::now();

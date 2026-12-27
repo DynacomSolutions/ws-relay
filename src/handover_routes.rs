@@ -28,10 +28,20 @@ pub struct HandoverRoutesSnapshot {
 
 #[derive(Debug, Deserialize)]
 struct RawHandoverRoutes {
-    #[serde(rename = "activeTarget")]
+    #[serde(
+        rename = "activeTarget",
+        deserialize_with = "deserialize_required_nullable_string"
+    )]
     active_target: Option<String>,
-    #[serde(rename = "pinnedThreads", default)]
+    #[serde(rename = "pinnedThreads")]
     pinned_threads: HashMap<String, String>,
+}
+
+fn deserialize_required_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 impl HandoverRoutesSnapshot {
@@ -161,7 +171,16 @@ impl HandoverRouter {
             let mut last_pinned_count: usize = 0;
             let mut consecutive_failures: u32 = 0;
             loop {
-                match fetch_handover_routes(&url).await {
+                let poll_result = tokio::select! {
+                    res = fetch_handover_routes(&url) => res,
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                match poll_result {
                     Ok(snapshot) => {
                         consecutive_failures = 0;
                         let active_str =
@@ -503,12 +522,24 @@ mod tests {
             r#"{"activeTarget": "", "pinnedThreads": {}}"#,
             r#"{"activeTarget": "http://", "pinnedThreads": {}}"#,
             r#"{"activeTarget": "http://10.42.0.11:3773", "pinnedThreads": {"t-1": "https://10.42.0.10:3773"}}"#,
+            r#"{"activeTarget": "http://10.42.0.11:99999", "pinnedThreads": {}}"#,
+            r#"{"activeTarget": "http://10.42.0.11:0", "pinnedThreads": {}}"#,
+            r#"{}"#,
+            r#"{"error": "boom"}"#,
+            r#"{"activeTarget": "http://10.42.0.11:3773"}"#,
+            r#"{"pinnedThreads": {}}"#,
         ] {
             assert!(
                 HandoverRoutesSnapshot::parse_json(bad_json).is_err(),
                 "expected invalid snapshot {bad_json} to fail parsing"
             );
         }
+        // Explicit `activeTarget: null` with `pinnedThreads` remains valid.
+        let null_active =
+            HandoverRoutesSnapshot::parse_json(r#"{"activeTarget": null, "pinnedThreads": {}}"#)
+                .unwrap();
+        assert_eq!(null_active.active_target, None);
+        assert!(null_active.pinned_threads.is_empty());
     }
 
     #[tokio::test]

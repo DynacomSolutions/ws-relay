@@ -411,7 +411,40 @@ impl UpstreamTarget {
         if host.is_empty() {
             return Err(format!("HTTP URL '{trimmed}' is missing a host"));
         }
-        let port = authority.port_u16().unwrap_or(80);
+        let raw_authority = authority.as_str();
+        if raw_authority.contains('@') {
+            return Err(format!("HTTP URL '{trimmed}' must not contain userinfo"));
+        }
+        let raw_port = if let Some(rest) = raw_authority.strip_prefix('[') {
+            let close = rest
+                .find(']')
+                .ok_or_else(|| format!("invalid IPv6 host in HTTP URL '{trimmed}'"))?;
+            let after = &rest[close + 1..];
+            if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err(format!("invalid authority in HTTP URL '{trimmed}'"));
+            }
+        } else {
+            raw_authority.split_once(':').map(|(_, p)| p)
+        };
+        let port = match raw_port {
+            Some(port_str) => {
+                if port_str.is_empty() {
+                    return Err(format!("empty port in HTTP URL '{trimmed}'"));
+                }
+                let port: u16 = port_str.parse().map_err(|err| {
+                    format!("invalid port '{port_str}' in HTTP URL '{trimmed}': {err}")
+                })?;
+                if port == 0 {
+                    return Err(format!("invalid port 0 in HTTP URL '{trimmed}'"));
+                }
+                port
+            }
+            None => 80,
+        };
         let authority_str = if port == 80 {
             host.clone()
         } else {
@@ -1294,6 +1327,10 @@ mod tests {
             "127.0.0.1:3774/handover-routes",
             "http:///handover-routes",
             "http://",
+            "http://10.0.0.1:99999/handover-routes",
+            "http://10.0.0.1:abc/handover-routes",
+            "http://10.0.0.1:0/handover-routes",
+            "http://10.0.0.1:/handover-routes",
             "not a valid uri",
         ] {
             let res = RuntimeConfig::from_config(&Config::parse_from(

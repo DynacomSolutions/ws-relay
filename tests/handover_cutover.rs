@@ -737,3 +737,124 @@ async fn m2_percent_encoded_thread_ids_match_pinned_pod() {
     let _ = shutdown_tx.send(true);
     let _ = relay_task.await;
 }
+
+/// H2 (blackhole): When Pod A silently drops TCP SYNs (blackholed node/pod IP), a single HTTP
+/// connect attempt must time out quickly rather than consuming the entire `--reconnect-timeout-ms`
+/// window, re-resolve handover routes, and fail over to healthy Pod B.
+#[tokio::test]
+async fn h2_http_retries_failover_from_blackholed_pod_a_to_pod_b() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    // Create a local listener with backlog=1 and never call accept(); saturate its accept queue
+    // so subsequent TCP connects silently hang (kernel drops SYNs on overflow).
+    let blackhole_sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    blackhole_sock
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    blackhole_sock.listen(1).unwrap();
+    let blackhole_addr = blackhole_sock
+        .local_addr()
+        .unwrap()
+        .as_socket()
+        .expect("ipv4 socket addr");
+
+    let mut queue_fillers = Vec::new();
+    let mut blackhole_confirmed = false;
+    for _ in 0..16 {
+        match tokio::time::timeout(
+            Duration::from_millis(80),
+            TcpStream::connect(blackhole_addr),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => queue_fillers.push(stream),
+            Ok(Err(err)) => panic!("unexpected connect error while saturating blackhole: {err}"),
+            Err(_) => {
+                blackhole_confirmed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        blackhole_confirmed,
+        "failed to saturate listen(1) accept queue for blackhole simulation"
+    );
+
+    let (pod_b, _stop_b) = start_mock_pod("pod-b").await;
+
+    let routes_body = Arc::new(RwLock::new(format!(
+        r#"{{"activeTarget":"http://{blackhole_addr}","pinnedThreads":{{}},"pods":[]}}"#
+    )));
+    let routes_addr = start_routes_server(Arc::clone(&routes_body)).await;
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let cfg = RuntimeConfig::from_config(&Config::parse_from([
+        "ws-relay",
+        "--upstream",
+        &format!("http://{blackhole_addr}"),
+        "--handover-routes-url",
+        &format!("http://{routes_addr}/handover-routes"),
+        "--handover-routes-poll-ms",
+        "100",
+        "--reconnect-initial-ms",
+        "50",
+        "--reconnect-max-ms",
+        "100",
+        "--reconnect-timeout-ms",
+        "8000",
+    ]))
+    .unwrap();
+
+    let relay_task = tokio::spawn(async move {
+        let _ = serve(cfg, relay_listener, shutdown_rx).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Fire both an idempotent GET and a non-idempotent POST while activeTarget points at the
+    // blackholed Pod A.
+    let get_fut = tokio::spawn(async move { http_get(relay_addr, "/mcp", None).await });
+    let post_fut = tokio::spawn(async move {
+        let stream = TcpStream::connect(relay_addr).await.unwrap();
+        let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(HOST, relay_addr.to_string())
+            .header(CONNECTION, "close")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).to_string())
+    });
+
+    // Wait briefly so both requests are actively stuck dialing blackholed Pod A, then flip routes.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    *routes_body.write().unwrap() =
+        format!(r#"{{"activeTarget":"http://{pod_b}","pinnedThreads":{{}},"pods":[]}}"#);
+
+    let get_res = tokio::time::timeout(Duration::from_secs(3), get_fut)
+        .await
+        .expect("GET hung on blackholed Pod A instead of failing over to Pod B")
+        .unwrap();
+    assert_eq!(get_res, (StatusCode::OK, "pod-b".into()));
+
+    let post_res = tokio::time::timeout(Duration::from_secs(3), post_fut)
+        .await
+        .expect("POST hung on blackholed Pod A instead of failing over to Pod B")
+        .unwrap();
+    assert_eq!(post_res, (StatusCode::OK, "pod-b".into()));
+
+    drop(queue_fillers);
+    drop(blackhole_sock);
+    let _ = shutdown_tx.send(true);
+    let _ = relay_task.await;
+}
