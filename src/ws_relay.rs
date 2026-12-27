@@ -30,13 +30,16 @@ use crate::config::{RuntimeConfig, WsTicketMintConfig};
 use crate::http_proxy::{RemintError, remint_ws_ticket_once};
 use crate::metrics::Metrics;
 use crate::recorder::{
-    FrameBuffer, FrameRecorder, GlobalHandoverBufferBudget, InFlightLimitExceeded, ObserveOutcome,
+    BufferPushOutcome, FrameBuffer, FrameRecorder, GlobalHandoverBufferBudget,
+    InFlightLimitExceeded, ObserveOutcome,
 };
 use crate::ticket_store::{TicketLease, WsTicketStore, extract_query_param, replace_query_param};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type DownstreamWs = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 type UpstreamWs = WebSocketStream<TcpStream>;
+
+const WS_WRITER_QUEUE_CAPACITY: usize = 64;
 
 struct ActiveWsGuard {
     metrics: Arc<Metrics>,
@@ -177,12 +180,18 @@ impl UpstreamConnectSpec {
         let Some(ticket) = extract_query_param(&self.ws_uri, &mint_cfg.query_param) else {
             return;
         };
-        if self.has_persistent_credential() {
+        // If the WebSocket upgrade already carries an explicit Authorization header (Bearer or
+        // DPoP), reconnect uses that header directly and does not need ticket re-minting.
+        // Do NOT treat an arbitrary `Cookie` header as disabling ticket re-minting: browsers and
+        // proxies routinely send unrelated cookies (theme, analytics, LB stickiness) alongside a
+        // minted `wsTicket`, so attaching the known lease ensures handover re-mints cleanly.
+        if self.has_bearer_auth() || self.has_dpop_authorization() {
             store.discard_pending(&ticket);
         } else {
             // `WsTicketStore` only records credentials from non-DPoP reusable Bearer/Cookie mint
             // POSTs (`MintCredential::has_capturable_credential`), so attaching by ticket is safe
-            // even when the initial WebSocket URI also carried a one-shot `dpop` query parameter.
+            // even when the initial WebSocket URI also carried a one-shot `dpop` query parameter
+            // or unrelated cookies.
             self.ticket_lease = store.attach(&ticket);
         }
     }
@@ -192,6 +201,22 @@ impl UpstreamConnectSpec {
     }
 
     fn prepare_for_reconnect(&mut self, ticket_query_param: Option<&str>) {
+        // When a stored mint credential lease is attached for re-minting on reconnect, strip the
+        // initial short-lived ticket and any one-shot `dpop` proof from the reconnect spec so
+        // neither an expired ticket nor a stale proof is replayed alongside the freshly minted
+        // ticket. This takes precedence over any unrelated `Cookie` header on the upgrade.
+        if self.ticket_lease.is_some() {
+            let param = ticket_query_param.unwrap_or("wsTicket");
+            let mut drop_keys = vec![param, "dpop"];
+            if param != "wsTicket" {
+                drop_keys.push("wsTicket");
+            }
+            self.ws_uri = strip_query_params(&self.ws_uri, &drop_keys);
+            self.forwarded_headers
+                .retain(|(name, _)| name.as_str() != "dpop");
+            return;
+        }
+
         if self.has_persistent_credential() {
             // Only strip `dpop` when Cookie session auth is present and NO Authorization/DPoP
             // header is used (so Cookie-only reconnects drop the expired ticket and its one-shot
@@ -210,22 +235,6 @@ impl UpstreamConnectSpec {
                 drop_keys.push("dpop");
             }
             self.ws_uri = strip_query_params(&self.ws_uri, &drop_keys);
-            return;
-        }
-
-        // When a stored mint credential lease is attached for re-minting on reconnect, strip the
-        // initial short-lived ticket and any one-shot `dpop` proof from the reconnect spec so
-        // neither an expired ticket nor a stale proof is replayed alongside the freshly minted
-        // ticket.
-        if self.ticket_lease.is_some() {
-            let param = ticket_query_param.unwrap_or("wsTicket");
-            let mut drop_keys = vec![param, "dpop"];
-            if param != "wsTicket" {
-                drop_keys.push("wsTicket");
-            }
-            self.ws_uri = strip_query_params(&self.ws_uri, &drop_keys);
-            self.forwarded_headers
-                .retain(|(name, _)| name.as_str() != "dpop");
         }
     }
 }
@@ -314,6 +323,14 @@ pub async fn handle_websocket_upgrade(
     .await
     {
         Ok(pair) => pair,
+        Err(WsConnectError::HttpRejected(resp)) => {
+            warn!(
+                status = resp.status().as_u16(),
+                upstream = %spec.redacted_uri(),
+                "initial upstream websocket upgrade rejected by upstream"
+            );
+            return forward_upstream_ws_rejection(*resp);
+        }
         Err(err) => {
             warn!(error = %err, upstream = %spec.redacted_uri(), "initial upstream websocket connect failed");
             return text_response(StatusCode::BAD_GATEWAY, "upstream websocket unavailable\n");
@@ -459,10 +476,82 @@ fn collect_forwarded_ws_headers(
     out
 }
 
-fn is_non_retryable_ws_handshake_error(err: &str) -> bool {
-    // Do not retry explicit 4xx client rejections (for example 401/403/404) for the full
-    // reconnect timeout; only retry transport errors and 5xx handover responses.
-    err.contains("HTTP error: 4")
+/// Structured error from a single upstream WebSocket connect/handshake attempt.
+enum WsConnectError {
+    /// Upstream returned a non-101 HTTP response (e.g. 401/403/404/429/503).
+    HttpRejected(Box<tungstenite::http::Response<Option<Vec<u8>>>>),
+    /// Transport, DNS, timeout, or protocol error.
+    Other(String),
+}
+
+impl std::fmt::Display for WsConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpRejected(resp) => {
+                write!(
+                    f,
+                    "upstream ws handshake rejected with HTTP {}",
+                    resp.status().as_u16()
+                )
+            }
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Returns true for 4xx client errors that are transient and safe to retry during handover
+/// (`408 Request Timeout`, `425 Too Early`, `429 Too Many Requests`).
+fn is_retryable_client_error(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+    )
+}
+
+fn is_non_retryable_ws_connect_error(err: &WsConnectError) -> bool {
+    match err {
+        WsConnectError::HttpRejected(resp) => {
+            let status = resp.status();
+            status.is_client_error() && !is_retryable_client_error(status)
+        }
+        WsConnectError::Other(_) => false,
+    }
+}
+
+fn is_hop_by_hop_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
+fn forward_upstream_ws_rejection(
+    resp: tungstenite::http::Response<Option<Vec<u8>>>,
+) -> Response<ProxyBody> {
+    let status = resp.status();
+    let mut builder = Response::builder().status(status);
+    for (name, value) in resp.headers() {
+        if !is_hop_by_hop_response_header(name.as_str()) {
+            builder = builder.header(name, value);
+        }
+    }
+    let body_bytes = resp.into_body().map(Bytes::from).unwrap_or_default();
+    match builder.body(
+        Full::new(body_bytes)
+            .map_err(|never| match never {})
+            .boxed(),
+    ) {
+        Ok(r) => r,
+        Err(_) => text_response(status, "upstream rejected websocket upgrade\n"),
+    }
 }
 
 fn is_message_too_long(err: &tungstenite::Error) -> bool {
@@ -525,17 +614,19 @@ async fn connect_initial_upstream(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), WsConnectError> {
     let deadline = Instant::now() + config.reconnect_timeout;
     let mut delay = config.reconnect_initial;
 
     loop {
         if *shutdown.borrow() {
-            return Err("relay shutting down".to_string());
+            return Err(WsConnectError::Other("relay shutting down".to_string()));
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err("initial upstream websocket connect timed out".to_string());
+            return Err(WsConnectError::Other(
+                "initial upstream websocket connect timed out".to_string(),
+            ));
         }
         let attempt_timeout = deadline
             .saturating_duration_since(now)
@@ -550,7 +641,7 @@ async fn connect_initial_upstream(
                     match res {
                         Ok(pair) => return Ok(pair),
                         Err(err) => {
-                            if is_non_retryable_ws_handshake_error(&err) {
+                            if is_non_retryable_ws_connect_error(&err) {
                                 return Err(err);
                             }
                             break err;
@@ -559,7 +650,7 @@ async fn connect_initial_upstream(
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        return Err("relay shutting down".to_string());
+                        return Err(WsConnectError::Other("relay shutting down".to_string()));
                     }
                 }
             }
@@ -574,7 +665,7 @@ async fn connect_initial_upstream(
             _ = tokio::time::sleep(sleep_for) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    return Err("relay shutting down".to_string());
+                    return Err(WsConnectError::Other("relay shutting down".to_string()));
                 }
             }
         }
@@ -617,35 +708,44 @@ async fn connect_upstream_once_with_uri(
     forwarded_headers: &[(HeaderName, HeaderValue)],
     config: &RuntimeConfig,
     timeout: Duration,
-) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), WsConnectError> {
     if timeout.is_zero() {
-        return Err(format!(
+        return Err(WsConnectError::Other(format!(
             "upstream websocket connect to {socket_addr} timed out"
-        ));
+        )));
     }
 
-    let request = build_upstream_ws_request_for_uri(ws_uri, forwarded_headers)?;
+    let request = build_upstream_ws_request_for_uri(ws_uri, forwarded_headers)
+        .map_err(WsConnectError::Other)?;
     let ws_config = config.websocket_config();
 
     tokio::time::timeout(timeout, async move {
-        let stream = TcpStream::connect(socket_addr)
-            .await
-            .map_err(|err| format!("tcp connect to {socket_addr} failed: {err}"))?;
+        let stream = TcpStream::connect(socket_addr).await.map_err(|err| {
+            WsConnectError::Other(format!("tcp connect to {socket_addr} failed: {err}"))
+        })?;
         let _ = stream.set_nodelay(true);
+        crate::apply_tcp_keepalive(&stream, config);
 
         client_async_with_config(request, stream, Some(ws_config))
             .await
-            .map_err(|err| format!("upstream ws handshake failed: {err}"))
+            .map_err(|err| match err {
+                tungstenite::Error::Http(resp) => WsConnectError::HttpRejected(Box::new(resp)),
+                other => WsConnectError::Other(format!("upstream ws handshake failed: {other}")),
+            })
     })
     .await
-    .map_err(|_| format!("upstream websocket connect to {socket_addr} timed out"))?
+    .map_err(|_| {
+        WsConnectError::Other(format!(
+            "upstream websocket connect to {socket_addr} timed out"
+        ))
+    })?
 }
 
 async fn connect_upstream_once(
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     timeout: Duration,
-) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), String> {
+) -> Result<(UpstreamWs, tungstenite::handshake::client::Response), WsConnectError> {
     connect_upstream_once_with_uri(
         &spec.socket_addr,
         &spec.ws_uri,
@@ -724,10 +824,10 @@ async fn connect_for_reconnect(
         )
         .await
         .map_err(|err| {
-            if is_non_retryable_ws_handshake_error(&err) {
-                UpstreamConnectError::NonRetryable(err)
+            if is_non_retryable_ws_connect_error(&err) {
+                UpstreamConnectError::NonRetryable(err.to_string())
             } else {
-                UpstreamConnectError::Retryable(err)
+                UpstreamConnectError::Retryable(err.to_string())
             }
         });
     }
@@ -736,10 +836,10 @@ async fn connect_for_reconnect(
     connect_upstream_once(spec, config, ws_timeout)
         .await
         .map_err(|err| {
-            if is_non_retryable_ws_handshake_error(&err) {
-                UpstreamConnectError::NonRetryable(err)
+            if is_non_retryable_ws_connect_error(&err) {
+                UpstreamConnectError::NonRetryable(err.to_string())
             } else {
-                UpstreamConnectError::Retryable(err)
+                UpstreamConnectError::Retryable(err.to_string())
             }
         })
 }
@@ -749,8 +849,469 @@ enum ReconnectOutcome {
     DownstreamClosed,
 }
 
+type DownstreamReadHalf = futures_util::stream::SplitStream<DownstreamWs>;
+type DownstreamWriteHalf = futures_util::stream::SplitSink<DownstreamWs, Message>;
+type UpstreamReadHalf = futures_util::stream::SplitStream<UpstreamWs>;
+type UpstreamWriteHalf = futures_util::stream::SplitSink<UpstreamWs, Message>;
+
+enum DownstreamOutItem {
+    Msg(Message),
+    /// Flush any protocol control frames auto-queued by tungstenite (e.g. auto-Pong).
+    Flush,
+}
+
+struct DownstreamWriter {
+    tx: mpsc::Sender<DownstreamOutItem>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl DownstreamWriter {
+    fn spawn(
+        mut sink: DownstreamWriteHalf,
+        write_timeout: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<DownstreamOutItem>(WS_WRITER_QUEUE_CAPACITY);
+        let handle = tokio::spawn(async move {
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    item = rx.recv() => item,
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            // Best-effort close frame on shutdown with a short bounded timeout so a
+                            // non-reading client can never stall SIGTERM drain.
+                            let _ = tokio::time::timeout(
+                                write_timeout.min(Duration::from_millis(250)),
+                                sink.send(Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Away,
+                                    reason: "relay shutting down".into(),
+                                }))),
+                            )
+                            .await;
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
+                match item {
+                    DownstreamOutItem::Flush => {
+                        let flush_res = tokio::select! {
+                            res = tokio::time::timeout(write_timeout, sink.flush()) => res,
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        if !matches!(flush_res, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    DownstreamOutItem::Msg(msg) => {
+                        let is_close = matches!(msg, Message::Close(_));
+                        if is_close {
+                            // Never abort an in-progress Close frame on shutdown; flush it within
+                            // a short bounded timeout so the client receives Close(1001) cleanly.
+                            let _ = tokio::time::timeout(
+                                write_timeout.min(Duration::from_millis(500)),
+                                sink.send(msg),
+                            )
+                            .await;
+                            break;
+                        }
+                        let send_res = tokio::select! {
+                            res = tokio::time::timeout(write_timeout, sink.send(msg)) => res,
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    let _ = tokio::time::timeout(
+                                        write_timeout.min(Duration::from_millis(250)),
+                                        sink.send(Message::Close(Some(CloseFrame {
+                                            code: CloseCode::Away,
+                                            reason: "relay shutting down".into(),
+                                        }))),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        if !matches!(send_res, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx, handle }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    async fn send(&self, msg: Message) -> bool {
+        self.tx.send(DownstreamOutItem::Msg(msg)).await.is_ok()
+    }
+
+    async fn flush(&self) -> bool {
+        self.tx.send(DownstreamOutItem::Flush).await.is_ok()
+    }
+
+    /// Attempts to queue a frame without blocking; if the queue is full, waits up to `timeout`
+    /// while watching `shutdown`.
+    async fn send_or_shutdown(
+        &self,
+        msg: Message,
+        timeout: Duration,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
+        tokio::select! {
+            res = tokio::time::timeout(timeout, self.tx.send(DownstreamOutItem::Msg(msg))) => {
+                matches!(res, Ok(Ok(())))
+            }
+            changed = shutdown.changed() => {
+                !(changed.is_err() || *shutdown.borrow())
+            }
+        }
+    }
+
+    async fn send_close(&self, frame: Option<CloseFrame>) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.tx.send(DownstreamOutItem::Msg(Message::Close(frame))),
+        )
+        .await;
+    }
+
+    async fn finish(self) {
+        drop(self.tx);
+        let _ = tokio::time::timeout(Duration::from_millis(300), self.handle).await;
+    }
+}
+
+enum UpstreamOutItem {
+    /// Data frame from downstream that may need rollback/buffering if upstream write fails.
+    Data {
+        msg: Message,
+        was_recorded: bool,
+        pending_rpc: crate::recorder::PendingRpcEvents,
+    },
+    /// Control frame (Close).
+    Control(Message),
+    /// Flush any protocol control frames auto-queued by tungstenite (e.g. auto-Pong).
+    Flush,
+}
+
+struct UpstreamFailedItem {
+    msg: Message,
+    was_recorded: bool,
+    pending_rpc: crate::recorder::PendingRpcEvents,
+}
+
+struct UpstreamWriter {
+    tx: mpsc::Sender<UpstreamOutItem>,
+    handle: tokio::task::JoinHandle<Vec<UpstreamFailedItem>>,
+}
+
+impl UpstreamWriter {
+    fn spawn(
+        mut sink: UpstreamWriteHalf,
+        write_timeout: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<UpstreamOutItem>(WS_WRITER_QUEUE_CAPACITY);
+        let handle = tokio::spawn(async move {
+            let drain_remaining =
+                |rx: &mut mpsc::Receiver<UpstreamOutItem>, failed: &mut Vec<UpstreamFailedItem>| {
+                    rx.close();
+                    while let Ok(item) = rx.try_recv() {
+                        if let UpstreamOutItem::Data {
+                            msg,
+                            was_recorded,
+                            pending_rpc,
+                        } = item
+                        {
+                            failed.push(UpstreamFailedItem {
+                                msg,
+                                was_recorded,
+                                pending_rpc,
+                            });
+                        }
+                    }
+                };
+
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    item = rx.recv() => item,
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            let _ = tokio::time::timeout(
+                                write_timeout.min(Duration::from_millis(250)),
+                                sink.close(),
+                            )
+                            .await;
+                            return Vec::new();
+                        }
+                        continue;
+                    }
+                };
+                let Some(item) = next_item else {
+                    return Vec::new();
+                };
+                match item {
+                    UpstreamOutItem::Flush => {
+                        let res = tokio::select! {
+                            r = tokio::time::timeout(write_timeout, sink.flush()) => r,
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Vec::new();
+                                }
+                                continue;
+                            }
+                        };
+                        if !matches!(res, Ok(Ok(()))) {
+                            let mut failed = Vec::new();
+                            drain_remaining(&mut rx, &mut failed);
+                            return failed;
+                        }
+                    }
+                    UpstreamOutItem::Control(msg) => {
+                        let is_close = matches!(msg, Message::Close(_));
+                        let res = tokio::select! {
+                            r = tokio::time::timeout(write_timeout, sink.send(msg)) => r,
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Vec::new();
+                                }
+                                continue;
+                            }
+                        };
+                        match res {
+                            Ok(Ok(())) if !is_close => {}
+                            Ok(Ok(())) => return Vec::new(),
+                            Ok(Err(_)) | Err(_) => {
+                                let mut failed = Vec::new();
+                                drain_remaining(&mut rx, &mut failed);
+                                return failed;
+                            }
+                        }
+                    }
+                    UpstreamOutItem::Data {
+                        msg,
+                        was_recorded,
+                        pending_rpc,
+                    } => {
+                        let res = tokio::select! {
+                            r = tokio::time::timeout(write_timeout, sink.send(msg.clone())) => r,
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return Vec::new();
+                                }
+                                continue;
+                            }
+                        };
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => {
+                                let mut failed = vec![UpstreamFailedItem {
+                                    msg,
+                                    was_recorded,
+                                    pending_rpc,
+                                }];
+                                drain_remaining(&mut rx, &mut failed);
+                                return failed;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx, handle }
+    }
+
+    async fn close_and_drop(self, frame: Option<CloseFrame>) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            self.tx
+                .send(UpstreamOutItem::Control(Message::Close(frame))),
+        )
+        .await;
+        drop(self.tx);
+        let _ = tokio::time::timeout(Duration::from_millis(250), self.handle).await;
+    }
+}
+
+enum RelayLoopExit {
+    /// Upstream failed or closed with a handover-eligible code. Contains any unsent frames
+    /// returned by the upstream writer task (already in send order).
+    Reconnect(Vec<UpstreamFailedItem>),
+    /// Session should end; close upstream with the optional frame and finish downstream.
+    CloseSession(Option<CloseFrame>),
+    /// Session should end; drop upstream without sending a close frame and finish downstream.
+    DropSession,
+}
+
+fn flush_eviction_metrics(recorder: &mut FrameRecorder, metrics: &Metrics) {
+    let evicted = recorder.take_evicted_count();
+    if evicted > 0 {
+        metrics
+            .recorded_evictions_total
+            .fetch_add(evicted, Ordering::Relaxed);
+    }
+}
+
+/// Pushes `msg` into the handover buffer while handling F-09 overflow semantics:
+/// - Logs a warning and increments `ws_relay_buffered_drops_total` whenever any frame is dropped.
+/// - If a frame can never fit (`FrameTooLarge`), closes downstream with 1009 instead of silently
+///   leaving a hole in the client stream.
+/// - If an evicted or unbuffered frame is a tracked RPC `Request`, closes downstream with 1012
+///   because seamless handover is no longer possible.
+///
+/// Returns `true` if the session may continue, or `false` if downstream was closed.
+async fn push_handover_buffer_checked(
+    down_writer: &DownstreamWriter,
+    msg: Message,
+    recorder: &FrameRecorder,
+    buffer: &mut FrameBuffer,
+    metrics: &Metrics,
+    spec: &UpstreamConnectSpec,
+) -> bool {
+    let frame_has_rpc_request = |m: &Message| -> bool {
+        recorder
+            .prepare_sent_request(m)
+            .map(|p| p.has_request())
+            .unwrap_or(false)
+    };
+
+    let incoming_is_rpc = frame_has_rpc_request(&msg);
+    match buffer.push_checked(msg) {
+        BufferPushOutcome::Buffered => true,
+        BufferPushOutcome::FrameTooLarge { size, limit } => {
+            metrics.buffered_drops_total.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                frame_bytes = size,
+                max_buffer_bytes = limit,
+                upstream = %spec.redacted_uri(),
+                "handover buffer cannot fit client frame; closing downstream with 1009 to avoid silent drop"
+            );
+            down_writer
+                .send_close(Some(CloseFrame {
+                    code: CloseCode::Size,
+                    reason: "handover buffer limit exceeded".into(),
+                }))
+                .await;
+            false
+        }
+        BufferPushOutcome::BufferedWithEvictions {
+            evicted_frames,
+            evicted_messages,
+        } => {
+            metrics
+                .buffered_drops_total
+                .fetch_add(evicted_frames, Ordering::Relaxed);
+            let evicted_rpc = evicted_messages.iter().any(frame_has_rpc_request);
+            warn!(
+                evicted_frames,
+                evicted_rpc,
+                upstream = %spec.redacted_uri(),
+                "handover buffer full; evicted oldest buffered client frame(s)"
+            );
+            if evicted_rpc {
+                down_writer
+                    .send_close(Some(CloseFrame {
+                        code: CloseCode::Restart,
+                        reason: "handover buffer overflow dropped RPC request".into(),
+                    }))
+                    .await;
+                return false;
+            }
+            true
+        }
+        BufferPushOutcome::GlobalBudgetExhausted {
+            evicted_frames,
+            evicted_messages,
+        } => {
+            metrics
+                .buffered_drops_total
+                .fetch_add(evicted_frames + 1, Ordering::Relaxed);
+            let evicted_rpc = incoming_is_rpc || evicted_messages.iter().any(frame_has_rpc_request);
+            warn!(
+                dropped_frames = evicted_frames + 1,
+                dropped_rpc = evicted_rpc,
+                upstream = %spec.redacted_uri(),
+                "global handover buffer budget exhausted; dropped client frame(s)"
+            );
+            if evicted_rpc {
+                down_writer
+                    .send_close(Some(CloseFrame {
+                        code: CloseCode::Restart,
+                        reason: "handover buffer budget exhausted for RPC request".into(),
+                    }))
+                    .await;
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Helper managing periodic protocol WebSocket Pings and Pong timeout for dead-peer detection.
+struct DownstreamKeepalive {
+    interval: Option<Duration>,
+    pong_timeout: Duration,
+    awaiting_pong: bool,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl DownstreamKeepalive {
+    fn new(interval: Option<Duration>, pong_timeout: Duration) -> Self {
+        let timer = interval.map(|d| Box::pin(tokio::time::sleep(d)));
+        Self {
+            interval,
+            pong_timeout,
+            awaiting_pong: false,
+            timer,
+        }
+    }
+
+    fn on_activity(&mut self) {
+        self.awaiting_pong = false;
+        if let Some(d) = self.interval {
+            self.timer = Some(Box::pin(tokio::time::sleep(d)));
+        }
+    }
+
+    async fn tick(&mut self) {
+        if let Some(t) = self.timer.as_mut() {
+            t.await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Called when `tick()` fires. Returns `true` if a Ping should be sent, or `false` if the
+    /// peer failed to answer the previous Ping within `pong_timeout` (dead peer).
+    fn on_timeout(&mut self) -> bool {
+        if self.awaiting_pong {
+            self.timer = None;
+            false
+        } else {
+            self.awaiting_pong = true;
+            self.timer = Some(Box::pin(tokio::time::sleep(self.pong_timeout)));
+            true
+        }
+    }
+}
+
 async fn run_relay_session(
-    mut downstream: DownstreamWs,
+    downstream: DownstreamWs,
     mut upstream: UpstreamWs,
     spec: UpstreamConnectSpec,
     config: Arc<RuntimeConfig>,
@@ -783,8 +1344,25 @@ async fn run_relay_session(
     let mut connected_at = Instant::now();
     let mut pending_handover_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
+    let (down_sink, mut down_read) = downstream.split();
+    let down_writer = DownstreamWriter::spawn(down_sink, config.ws_write_timeout, shutdown.clone());
+    let mut keepalive = DownstreamKeepalive::new(config.ws_ping_interval, config.ws_pong_timeout);
+
     loop {
-        let needs_reconnect = loop {
+        let (up_sink, mut up_read): (UpstreamWriteHalf, UpstreamReadHalf) = upstream.split();
+        let up_writer = UpstreamWriter::spawn(up_sink, config.ws_write_timeout, shutdown.clone());
+        let up_tx = up_writer.tx;
+        let mut up_handle = up_writer.handle;
+        let down_tx = down_writer.tx.clone();
+        let mut up_handle_finished = false;
+
+        let exit = loop {
+            // Only read from downstream when upstream writer has queue capacity, and only read
+            // from upstream when downstream writer has queue capacity. This prevents two-way TCP
+            // backpressure deadlocks while keeping memory strictly bounded.
+            let can_accept_down = !up_tx.is_closed() && up_tx.capacity() > 0;
+            let can_accept_up = !down_tx.is_closed() && down_tx.capacity() > 0;
+
             tokio::select! {
                 _ = async {
                     if let Some(sleep) = pending_handover_sleep.as_mut() {
@@ -798,31 +1376,61 @@ async fn run_relay_session(
                         .seamless_handovers_total
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        let _ = downstream.send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Away,
-                            reason: "relay shutting down".into(),
-                        }))).await;
-                        let _ = upstream.close(None).await;
-                        return;
+                _ = keepalive.tick() => {
+                    if keepalive.on_timeout() {
+                        if down_tx.try_send(DownstreamOutItem::Msg(Message::Ping(Bytes::new()))).is_err()
+                            && down_tx.is_closed()
+                        {
+                            break RelayLoopExit::DropSession;
+                        }
+                    } else {
+                        warn!(
+                            upstream = %spec.redacted_uri(),
+                            pong_timeout_ms = config.ws_pong_timeout.as_millis() as u64,
+                            "downstream websocket peer missed protocol ping/pong keepalive; closing session"
+                        );
+                        down_writer
+                            .send_close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "ping timeout".into(),
+                            }))
+                            .await;
+                        break RelayLoopExit::DropSession;
                     }
                 }
-                down_item = downstream.next() => {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        down_writer
+                            .send_close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "relay shutting down".into(),
+                            }))
+                            .await;
+                        break RelayLoopExit::DropSession;
+                    }
+                }
+                writer_done = &mut up_handle => {
+                    up_handle_finished = true;
+                    let failed = writer_done.unwrap_or_default();
+                    break RelayLoopExit::Reconnect(failed);
+                }
+                down_item = down_read.next(), if can_accept_down => {
                     match down_item {
-                        Some(Ok(Message::Ping(payload))) => {
-                            if downstream.send(Message::Pong(payload)).await.is_err() {
-                                let _ = upstream.close(None).await;
-                                return;
+                        Some(Ok(Message::Ping(_))) => {
+                            keepalive.on_activity();
+                            if !down_writer.flush().await {
+                                break RelayLoopExit::CloseSession(None);
                             }
                         }
-                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+                            keepalive.on_activity();
+                        }
                         Some(Ok(Message::Close(frame))) => {
-                            let _ = upstream.send(Message::Close(frame.clone())).await;
-                            let _ = downstream.send(Message::Close(frame)).await;
-                            return;
+                            down_writer.send_close(frame.clone()).await;
+                            break RelayLoopExit::CloseSession(frame);
                         }
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                            keepalive.on_activity();
                             let (outcome, pending_rpc) = match recorder.observe_and_prepare(&msg) {
                                 Ok(res) => res,
                                 Err(err) => {
@@ -831,136 +1439,213 @@ async fn run_relay_session(
                                         upstream = %spec.redacted_uri(),
                                         "downstream exceeded in-flight RPC request limit; closing with 1008"
                                     );
-                                    let _ = downstream
-                                        .send(Message::Close(Some(CloseFrame {
+                                    down_writer
+                                        .send_close(Some(CloseFrame {
                                             code: CloseCode::Policy,
                                             reason: "in-flight request limit exceeded".into(),
-                                        })))
+                                        }))
                                         .await;
-                                    let _ = upstream.close(None).await;
-                                    return;
+                                    break RelayLoopExit::CloseSession(None);
                                 }
                             };
-                            if let Err(err) = upstream.send(msg.clone()).await {
-                                debug!(error = %err, "upstream send failed; starting handover");
-                                if let Some(pong) = config.match_app_ping(&msg) {
-                                    metrics
-                                        .hold_app_pongs_total
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    if downstream.send(pong).await.is_err() {
-                                        return;
-                                    }
-                                } else if outcome == ObserveOutcome::Ignored {
-                                    let dropped = buffer.push(msg);
-                                    if dropped > 0 {
-                                        metrics.buffered_drops_total.fetch_add(dropped, Ordering::Relaxed);
-                                    }
-                                }
-                                break true;
-                            }
-                            if outcome == ObserveOutcome::Ignored
-                                && let Err(err) = recorder.commit_sent_request(pending_rpc)
+                            flush_eviction_metrics(&mut recorder, &metrics);
+                            let was_recorded = outcome != ObserveOutcome::Ignored;
+                            if !was_recorded
+                                && let Err(err) = recorder.commit_sent_request(&pending_rpc)
                             {
                                 warn!(
                                     error = %err,
                                     upstream = %spec.redacted_uri(),
                                     "downstream exceeded in-flight RPC request limit; closing with 1008"
                                 );
-                                let _ = downstream
-                                    .send(Message::Close(Some(CloseFrame {
+                                down_writer
+                                    .send_close(Some(CloseFrame {
                                         code: CloseCode::Policy,
                                         reason: "in-flight request limit exceeded".into(),
-                                    })))
+                                    }))
                                     .await;
-                                let _ = upstream.close(None).await;
-                                return;
+                                break RelayLoopExit::CloseSession(None);
+                            }
+                            if let Err(mpsc::error::TrySendError::Closed(UpstreamOutItem::Data {
+                                msg,
+                                was_recorded,
+                                pending_rpc,
+                            })) = up_tx.try_send(UpstreamOutItem::Data {
+                                msg,
+                                was_recorded,
+                                pending_rpc,
+                            }) {
+                                debug!("upstream writer channel closed; starting handover");
+                                let mut failed = (&mut up_handle).await.unwrap_or_default();
+                                up_handle_finished = true;
+                                failed.push(UpstreamFailedItem {
+                                    msg,
+                                    was_recorded,
+                                    pending_rpc,
+                                });
+                                break RelayLoopExit::Reconnect(failed);
                             }
                         }
                         Some(Err(err)) if is_message_too_long(&err) => {
                             warn!(error = %err, "downstream websocket message exceeded size limit; closing with 1009");
-                            let _ = downstream
-                                .send(Message::Close(Some(CloseFrame {
+                            down_writer
+                                .send_close(Some(CloseFrame {
                                     code: CloseCode::Size,
                                     reason: "message too big".into(),
-                                })))
+                                }))
                                 .await;
-                            let _ = upstream.close(None).await;
-                            return;
+                            break RelayLoopExit::CloseSession(None);
                         }
                         None | Some(Err(_)) => {
-                            let _ = upstream.close(None).await;
-                            return;
+                            break RelayLoopExit::CloseSession(None);
                         }
                     }
                 }
-                up_item = upstream.next() => {
+                up_item = up_read.next(), if can_accept_up => {
                     match up_item {
-                        Some(Ok(Message::Ping(payload))) => {
-                            if upstream.send(Message::Pong(payload)).await.is_err() {
-                                break true;
+                        Some(Ok(Message::Ping(_))) => {
+                            if up_tx.try_send(UpstreamOutItem::Flush).is_err() && up_tx.is_closed() {
+                                let failed = (&mut up_handle).await.unwrap_or_default();
+                                up_handle_finished = true;
+                                break RelayLoopExit::Reconnect(failed);
                             }
                         }
                         Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
                             recorder.observe_upstream(&msg);
-                            if downstream.send(msg).await.is_err() {
-                                let _ = upstream.close(None).await;
-                                return;
+                            if down_tx.try_send(DownstreamOutItem::Msg(msg)).is_err()
+                                && down_tx.is_closed()
+                            {
+                                break RelayLoopExit::CloseSession(None);
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
                             if should_handover_on_close(frame.as_ref(), &config.handover_close_codes) {
                                 info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket with restart/transient code; holding downstream open");
-                                break true;
+                                break RelayLoopExit::Reconnect(Vec::new());
                             }
                             info!(?frame, upstream = %spec.redacted_uri(), "upstream closed websocket with deliberate close code; forwarding to downstream");
-                            let _ = downstream.send(Message::Close(frame)).await;
-                            return;
+                            down_writer.send_close(frame).await;
+                            break RelayLoopExit::DropSession;
                         }
                         None => {
                             info!(upstream = %spec.redacted_uri(), "upstream websocket EOF; holding downstream open");
-                            break true;
+                            break RelayLoopExit::Reconnect(Vec::new());
                         }
                         Some(Err(err)) if is_message_too_long(&err) => {
                             warn!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket message exceeded size limit; closing downstream with 1009");
-                            let _ = upstream
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: CloseCode::Size,
-                                    reason: "message too big".into(),
-                                })))
-                                .await;
-                            let _ = downstream
-                                .send(Message::Close(Some(CloseFrame {
+                            down_writer
+                                .send_close(Some(CloseFrame {
                                     code: CloseCode::Size,
                                     reason: "upstream message too big".into(),
-                                })))
+                                }))
                                 .await;
-                            return;
+                            break RelayLoopExit::CloseSession(Some(CloseFrame {
+                                code: CloseCode::Size,
+                                reason: "message too big".into(),
+                            }));
                         }
                         Some(Err(err)) => {
                             info!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket error; holding downstream open");
-                            break true;
+                            break RelayLoopExit::Reconnect(Vec::new());
                         }
                     }
+                }
+                // If both writer queues are momentarily full, wake up as soon as either acquires
+                // capacity or closes, without busy-looping.
+                permit = up_tx.reserve(), if !can_accept_down && !up_tx.is_closed() => {
+                    if permit.is_err() {
+                        let failed = (&mut up_handle).await.unwrap_or_default();
+                        up_handle_finished = true;
+                        break RelayLoopExit::Reconnect(failed);
+                    }
+                }
+                permit = down_tx.reserve(), if !can_accept_up && !down_tx.is_closed() => {
+                    if permit.is_err() {
+                        break RelayLoopExit::CloseSession(None);
+                    }
+                }
+                // Downstream writer task exited unexpectedly (e.g. write timeout or TCP reset).
+                _ = down_tx.closed() => {
+                    break RelayLoopExit::CloseSession(None);
                 }
             }
         };
 
-        if !needs_reconnect {
-            return;
+        drop(down_tx);
+        let failed_items = match exit {
+            RelayLoopExit::Reconnect(mut failed) => {
+                drop(up_tx);
+                if !up_handle_finished
+                    && let Ok(Ok(more)) =
+                        tokio::time::timeout(Duration::from_millis(200), &mut up_handle).await
+                {
+                    failed.extend(more);
+                }
+                failed
+            }
+            RelayLoopExit::CloseSession(frame) => {
+                let writer = UpstreamWriter {
+                    tx: up_tx,
+                    handle: up_handle,
+                };
+                writer.close_and_drop(frame).await;
+                down_writer.finish().await;
+                return;
+            }
+            RelayLoopExit::DropSession => {
+                drop(up_tx);
+                if !up_handle_finished {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), &mut up_handle).await;
+                }
+                down_writer.finish().await;
+                return;
+            }
+        };
+
+        // Roll back and buffer any frames that failed to send to upstream.
+        for failed in failed_items {
+            if !failed.was_recorded {
+                recorder.rollback_sent_request(&failed.pending_rpc);
+                if let Some(pong) = config.match_app_ping(&failed.msg) {
+                    metrics.hold_app_pongs_total.fetch_add(1, Ordering::Relaxed);
+                    if !down_writer
+                        .send_or_shutdown(pong, config.ws_write_timeout, &mut shutdown)
+                        .await
+                    {
+                        down_writer.finish().await;
+                        return;
+                    }
+                } else if !push_handover_buffer_checked(
+                    &down_writer,
+                    failed.msg,
+                    &recorder,
+                    &mut buffer,
+                    &metrics,
+                    &spec,
+                )
+                .await
+                {
+                    down_writer.finish().await;
+                    return;
+                }
+            }
         }
 
         // Disconnecting before `reconnect_stable` cancels the pending seamless handover credit.
         let _ = pending_handover_sleep.take();
 
-        if close_if_orphaned_requests(&mut downstream, &mut recorder, &metrics, &spec).await {
+        if close_if_orphaned_requests(&down_writer, &mut recorder, &metrics, &spec).await {
+            down_writer.finish().await;
             return;
         }
 
         backoff.on_disconnect(connected_at.elapsed());
 
         match reconnect_upstream(
-            &mut downstream,
+            &mut down_read,
+            &down_writer,
+            &mut keepalive,
             &spec,
             &config,
             &metrics,
@@ -986,6 +1671,7 @@ async fn run_relay_session(
                 }
             }
             ReconnectOutcome::DownstreamClosed => {
+                down_writer.finish().await;
                 return;
             }
         }
@@ -1015,7 +1701,7 @@ fn format_orphaned_id_sample(orphaned: &[String]) -> Vec<String> {
 }
 
 async fn close_if_orphaned_requests(
-    downstream: &mut DownstreamWs,
+    down_writer: &DownstreamWriter,
     recorder: &mut FrameRecorder,
     metrics: &Metrics,
     spec: &UpstreamConnectSpec,
@@ -1034,11 +1720,11 @@ async fn close_if_orphaned_requests(
         upstream = %spec.redacted_uri(),
         "upstream disconnected with orphaned in-flight RPC requests; closing downstream with 1012"
     );
-    let _ = downstream
-        .send(Message::Close(Some(CloseFrame {
+    down_writer
+        .send_close(Some(CloseFrame {
             code: CloseCode::Restart,
             reason: "upstream handover orphaned in-flight requests".into(),
-        })))
+        }))
         .await;
     true
 }
@@ -1046,7 +1732,10 @@ async fn close_if_orphaned_requests(
 #[allow(clippy::too_many_arguments)]
 async fn sleep_during_handover(
     wait: Duration,
-    downstream: &mut DownstreamWs,
+    down_read: &mut DownstreamReadHalf,
+    down_writer: &DownstreamWriter,
+    keepalive: &mut DownstreamKeepalive,
+    spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
@@ -1059,17 +1748,55 @@ async fn sleep_during_handover(
     loop {
         tokio::select! {
             _ = &mut sleep_fut => return true,
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    let _ = downstream.send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::Away,
-                        reason: "relay shutting down".into(),
-                    }))).await;
+            _ = keepalive.tick() => {
+                if keepalive.on_timeout() {
+                    if down_writer
+                        .tx
+                        .try_send(DownstreamOutItem::Msg(Message::Ping(Bytes::new())))
+                        .is_err()
+                        && down_writer.is_closed()
+                    {
+                        return false;
+                    }
+                } else {
+                    warn!(
+                        upstream = %spec.redacted_uri(),
+                        "downstream websocket peer missed ping/pong during handover; closing"
+                    );
+                    down_writer
+                        .send_close(Some(CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "ping timeout".into(),
+                        }))
+                        .await;
                     return false;
                 }
             }
-            down_item = downstream.next() => {
-                if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    down_writer
+                        .send_close(Some(CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "relay shutting down".into(),
+                        }))
+                        .await;
+                    return false;
+                }
+            }
+            _ = down_writer.tx.closed() => return false,
+            down_item = down_read.next() => {
+                if !handle_downstream_during_handover(
+                    down_writer,
+                    keepalive,
+                    down_item,
+                    spec,
+                    config,
+                    recorder,
+                    buffer,
+                    metrics,
+                )
+                .await
+                {
                     return false;
                 }
             }
@@ -1079,7 +1806,9 @@ async fn sleep_during_handover(
 
 #[allow(clippy::too_many_arguments)]
 async fn reconnect_upstream(
-    downstream: &mut DownstreamWs,
+    down_read: &mut DownstreamReadHalf,
+    down_writer: &DownstreamWriter,
+    keepalive: &mut DownstreamKeepalive,
     spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     metrics: &Metrics,
@@ -1095,7 +1824,16 @@ async fn reconnect_upstream(
         if now < deadline {
             let wait = backoff.next_delay().min(deadline - now);
             if !sleep_during_handover(
-                wait, downstream, config, recorder, buffer, metrics, shutdown,
+                wait,
+                down_read,
+                down_writer,
+                keepalive,
+                spec,
+                config,
+                recorder,
+                buffer,
+                metrics,
+                shutdown,
             )
             .await
             {
@@ -1118,17 +1856,52 @@ async fn reconnect_upstream(
         let connect_result = loop {
             tokio::select! {
                 res = &mut connect_fut => break Some(res),
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        let _ = downstream.send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Away,
-                            reason: "relay shutting down".into(),
-                        }))).await;
+                _ = keepalive.tick() => {
+                    if keepalive.on_timeout() {
+                        if down_writer.tx.try_send(DownstreamOutItem::Msg(Message::Ping(Bytes::new()))).is_err()
+                            && down_writer.is_closed()
+                        {
+                            return ReconnectOutcome::DownstreamClosed;
+                        }
+                    } else {
+                        warn!(
+                            upstream = %spec.redacted_uri(),
+                            "downstream websocket peer missed ping/pong during reconnect; closing"
+                        );
+                        down_writer
+                            .send_close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "ping timeout".into(),
+                            }))
+                            .await;
                         return ReconnectOutcome::DownstreamClosed;
                     }
                 }
-                down_item = downstream.next() => {
-                    if !handle_downstream_during_handover(downstream, down_item, config, recorder, buffer, metrics).await {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        down_writer
+                            .send_close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "relay shutting down".into(),
+                            }))
+                            .await;
+                        return ReconnectOutcome::DownstreamClosed;
+                    }
+                }
+                _ = down_writer.tx.closed() => return ReconnectOutcome::DownstreamClosed,
+                down_item = down_read.next() => {
+                    if !handle_downstream_during_handover(
+                        down_writer,
+                        keepalive,
+                        down_item,
+                        spec,
+                        config,
+                        recorder,
+                        buffer,
+                        metrics,
+                    )
+                    .await
+                    {
                         return ReconnectOutcome::DownstreamClosed;
                     }
                 }
@@ -1140,7 +1913,7 @@ async fn reconnect_upstream(
                 let replay_result = {
                     let replay_fut = tokio::time::timeout_at(
                         attempt_deadline,
-                        replay_and_flush(&mut new_upstream, recorder, buffer),
+                        replay_and_flush(&mut new_upstream, recorder, buffer, metrics),
                     );
                     tokio::pin!(replay_fut);
                     loop {
@@ -1148,10 +1921,12 @@ async fn reconnect_upstream(
                             res = &mut replay_fut => break res,
                             _ = shutdown.changed() => {
                                 if *shutdown.borrow() {
-                                    let _ = downstream.send(Message::Close(Some(CloseFrame {
-                                        code: CloseCode::Away,
-                                        reason: "relay shutting down".into(),
-                                    }))).await;
+                                    down_writer
+                                        .send_close(Some(CloseFrame {
+                                            code: CloseCode::Away,
+                                            reason: "relay shutting down".into(),
+                                        }))
+                                        .await;
                                     return ReconnectOutcome::DownstreamClosed;
                                 }
                             }
@@ -1171,24 +1946,24 @@ async fn reconnect_upstream(
                             upstream = %spec.redacted_uri(),
                             "downstream exceeded in-flight RPC request limit during replay; closing with 1008"
                         );
-                        let _ = downstream
-                            .send(Message::Close(Some(CloseFrame {
+                        down_writer
+                            .send_close(Some(CloseFrame {
                                 code: CloseCode::Policy,
                                 reason: "in-flight request limit exceeded".into(),
-                            })))
+                            }))
                             .await;
                         let _ = new_upstream.close(None).await;
                         return ReconnectOutcome::DownstreamClosed;
                     }
                     Ok(Err(ReplayFlushError::Upstream(err))) => {
                         debug!(error = %err, upstream = %spec.redacted_uri(), "replay or flush failed on fresh upstream; retrying");
-                        if close_if_orphaned_requests(downstream, recorder, metrics, spec).await {
+                        if close_if_orphaned_requests(down_writer, recorder, metrics, spec).await {
                             return ReconnectOutcome::DownstreamClosed;
                         }
                     }
                     Err(_) => {
                         debug!(upstream = %spec.redacted_uri(), "replay or flush timed out on fresh upstream; retrying");
-                        if close_if_orphaned_requests(downstream, recorder, metrics, spec).await {
+                        if close_if_orphaned_requests(down_writer, recorder, metrics, spec).await {
                             return ReconnectOutcome::DownstreamClosed;
                         }
                     }
@@ -1203,11 +1978,11 @@ async fn reconnect_upstream(
                     .failed_handovers_total
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(error = %err, upstream = %spec.redacted_uri(), "upstream websocket reconnect rejected; closing downstream for immediate client re-auth");
-                let _ = downstream
-                    .send(Message::Close(Some(CloseFrame {
+                down_writer
+                    .send_close(Some(CloseFrame {
                         code: CloseCode::Away,
                         reason: "upstream auth refresh required".into(),
-                    })))
+                    }))
                     .await;
                 return ReconnectOutcome::DownstreamClosed;
             }
@@ -1223,7 +1998,16 @@ async fn reconnect_upstream(
         }
         let wait = backoff.next_delay().min(deadline - now);
         if !sleep_during_handover(
-            wait, downstream, config, recorder, buffer, metrics, shutdown,
+            wait,
+            down_read,
+            down_writer,
+            keepalive,
+            spec,
+            config,
+            recorder,
+            buffer,
+            metrics,
+            shutdown,
         )
         .await
         {
@@ -1235,52 +2019,62 @@ async fn reconnect_upstream(
         .failed_handovers_total
         .fetch_add(1, Ordering::Relaxed);
     warn!(upstream = %spec.redacted_uri(), "upstream websocket reconnect timed out");
-    let _ = downstream
-        .send(Message::Close(Some(CloseFrame {
+    down_writer
+        .send_close(Some(CloseFrame {
             code: CloseCode::Error,
             reason: "upstream reconnect timeout".into(),
-        })))
+        }))
         .await;
     ReconnectOutcome::DownstreamClosed
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_downstream_during_handover(
-    downstream: &mut DownstreamWs,
+    down_writer: &DownstreamWriter,
+    keepalive: &mut DownstreamKeepalive,
     item: Option<Result<Message, tungstenite::Error>>,
+    spec: &UpstreamConnectSpec,
     config: &RuntimeConfig,
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
     metrics: &Metrics,
 ) -> bool {
     match item {
-        Some(Ok(Message::Ping(payload))) => downstream.send(Message::Pong(payload)).await.is_ok(),
-        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => true,
+        Some(Ok(Message::Ping(_))) => {
+            keepalive.on_activity();
+            down_writer.flush().await
+        }
+        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+            keepalive.on_activity();
+            true
+        }
         Some(Ok(Message::Close(frame))) => {
-            let _ = downstream.send(Message::Close(frame)).await;
+            down_writer.send_close(frame).await;
             false
         }
         Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+            keepalive.on_activity();
             if let Some(pong) = config.match_app_ping(&msg) {
                 metrics.hold_app_pongs_total.fetch_add(1, Ordering::Relaxed);
-                return downstream.send(pong).await.is_ok();
+                return down_writer.send(pong).await;
             }
-            if recorder.observe(&msg) == ObserveOutcome::Ignored {
-                let dropped = buffer.push(msg);
-                if dropped > 0 {
-                    metrics
-                        .buffered_drops_total
-                        .fetch_add(dropped, Ordering::Relaxed);
-                }
+            if recorder.observe_unrecord_only(&msg) {
+                return true;
             }
-            true
+            // F-13: Keep all remaining gap frames (commands AND new subscriptions) in the
+            // ordered handover buffer instead of recording new subscriptions directly into
+            // `recorder` during the gap. That guarantees pre-gap subscriptions are replayed
+            // first, followed by all gap frames in exact client order, with recorder updated as
+            // each gap frame is flushed.
+            push_handover_buffer_checked(down_writer, msg, recorder, buffer, metrics, spec).await
         }
         Some(Err(err)) if is_message_too_long(&err) => {
             warn!(error = %err, "downstream websocket message exceeded size limit during handover; closing with 1009");
-            let _ = downstream
-                .send(Message::Close(Some(CloseFrame {
+            down_writer
+                .send_close(Some(CloseFrame {
                     code: CloseCode::Size,
                     reason: "message too big".into(),
-                })))
+                }))
                 .await;
             false
         }
@@ -1297,6 +2091,7 @@ async fn replay_and_flush(
     upstream: &mut UpstreamWs,
     recorder: &mut FrameRecorder,
     buffer: &mut FrameBuffer,
+    metrics: &Metrics,
 ) -> Result<(), ReplayFlushError> {
     for frame in recorder.replay_frames() {
         upstream
@@ -1305,34 +2100,38 @@ async fn replay_and_flush(
             .map_err(ReplayFlushError::Upstream)?;
     }
     while let Some(frame) = buffer.front() {
-        let pending = recorder
-            .prepare_sent_request(frame)
+        let (outcome, pending) = recorder
+            .observe_and_prepare(frame)
             .map_err(ReplayFlushError::InFlightLimitExceeded)?;
-        if pending.has_request() {
+        flush_eviction_metrics(recorder, metrics);
+        if outcome == ObserveOutcome::Ignored && pending.has_request() {
             // Track non-subscription RPC requests and remove them from the buffer BEFORE
             // `send().await` so if `timeout_at` cancels an in-progress write (which may have
             // partially delivered bytes), the request is never replayed a second time and is
             // counted as orphaned to close downstream with 1012.
             let frame = buffer.pop_front().expect("front frame just checked");
             recorder
-                .commit_sent_request(pending)
+                .commit_sent_request(&pending)
                 .map_err(ReplayFlushError::InFlightLimitExceeded)?;
             upstream
                 .send(frame)
                 .await
                 .map_err(ReplayFlushError::Upstream)?;
         } else {
-            // Untracked (non-RPC) frames remain at the front of the buffer until `send().await`
-            // succeeds so cancellation by `timeout_at` preserves them for the next reconnect.
+            // Subscriptions, unsubscriptions, and untracked non-RPC frames remain at the front
+            // of the buffer until `send().await` succeeds so cancellation by `timeout_at`
+            // preserves them for the next reconnect.
             let frame = frame.clone();
             upstream
                 .send(frame)
                 .await
                 .map_err(ReplayFlushError::Upstream)?;
             let _ = buffer.pop_front();
-            let _ = recorder
-                .commit_sent_request(pending)
-                .map_err(ReplayFlushError::InFlightLimitExceeded)?;
+            if outcome == ObserveOutcome::Ignored {
+                let _ = recorder
+                    .commit_sent_request(&pending)
+                    .map_err(ReplayFlushError::InFlightLimitExceeded)?;
+            }
         }
     }
     Ok(())
@@ -1634,8 +2433,8 @@ mod tests {
         drop(spec);
         assert!(store.is_empty());
 
-        // When persistent Cookie auth is present alongside wsTicket + dpop, discard the pending
-        // ticket entry and strip wsTicket + dpop so Cookie auth is used on reconnect.
+        // F-12: Arbitrary Cookie headers (e.g. theme/analytics cookies) must NOT disable ticket
+        // re-minting when the client explicitly minted and presented a wsTicket.
         let cred_cookie = crate::ticket_store::MintCredential::from_http_request(
             &"/api/auth/websocket-ticket/rpc".parse().unwrap(),
             &mint_headers,
@@ -1648,19 +2447,49 @@ mod tests {
             ws_uri:
                 "ws://t3-hq:3773/ws?wsTicket=ticket-cookie&dpop=stale-proof&orchestrationProtocol=2"
                     .to_string(),
-            forwarded_headers: vec![(
-                http::header::COOKIE,
-                HeaderValue::from_static("t3_session=longlived"),
-            )],
+            forwarded_headers: vec![(http::header::COOKIE, HeaderValue::from_static("theme=dark"))],
             ticket_lease: None,
         };
         cookie_spec.attach_ticket_lease_if_eligible(Some(&mint_cfg), Some(&store));
-        assert!(cookie_spec.ticket_lease.is_none());
-        assert!(store.is_empty());
+        assert!(
+            cookie_spec.ticket_lease.is_some(),
+            "unrelated Cookie header must not disable ticket re-minting"
+        );
         cookie_spec.prepare_for_reconnect(Some(&mint_cfg.query_param));
         assert_eq!(
             cookie_spec.ws_uri,
             "ws://t3-hq:3773/ws?orchestrationProtocol=2"
+        );
+        drop(cookie_spec);
+        assert!(store.is_empty());
+
+        // Explicit Authorization: Bearer header takes precedence over ticket re-minting and
+        // discards the pending ticket entry.
+        let cred_bearer = crate::ticket_store::MintCredential::from_http_request(
+            &"/api/auth/websocket-ticket/rpc".parse().unwrap(),
+            &mint_headers,
+            Bytes::new(),
+        )
+        .unwrap();
+        store.insert("ticket-bearer".to_string(), cred_bearer);
+        let mut bearer_spec = UpstreamConnectSpec {
+            socket_addr: "127.0.0.1:3773".to_string(),
+            ws_uri:
+                "ws://t3-hq:3773/ws?wsTicket=ticket-bearer&dpop=stale-proof&orchestrationProtocol=2"
+                    .to_string(),
+            forwarded_headers: vec![(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer longlived-token"),
+            )],
+            ticket_lease: None,
+        };
+        bearer_spec.attach_ticket_lease_if_eligible(Some(&mint_cfg), Some(&store));
+        assert!(bearer_spec.ticket_lease.is_none());
+        assert!(store.is_empty());
+        bearer_spec.prepare_for_reconnect(Some(&mint_cfg.query_param));
+        assert_eq!(
+            bearer_spec.ws_uri,
+            "ws://t3-hq:3773/ws?dpop=stale-proof&orchestrationProtocol=2"
         );
 
         // When a ticket was NOT stored (for example a DPoP-bound mint POST rejected by

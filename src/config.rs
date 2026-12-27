@@ -29,21 +29,15 @@ pub struct Config {
     pub upstream: String,
 
     /// Frame matchers that record subscribe frames for replay on reconnect.
-    /// Format: "prefix:<text>" or "json:<dot.path>=<value>".
-    #[arg(
-        long = "record-match",
-        env = "WS_RELAY_RECORD_MATCH",
-        value_delimiter = ','
-    )]
+    /// Format: "prefix:<text>", "json:<dot.path>=<value>", or "effect-stream:<tag>".
+    /// Accepts repeated flags, comma-separated lists, or a JSON array of matcher strings.
+    #[arg(long = "record-match", env = "WS_RELAY_RECORD_MATCH")]
     pub record_match: Vec<String>,
 
     /// Frame matchers that clear matching recorded subscribe frames.
     /// Format: "prefix:<text>" or "json:<dot.path>=<value>".
-    #[arg(
-        long = "unrecord-match",
-        env = "WS_RELAY_UNRECORD_MATCH",
-        value_delimiter = ','
-    )]
+    /// Accepts repeated flags, comma-separated lists, or a JSON array of matcher strings.
+    #[arg(long = "unrecord-match", env = "WS_RELAY_UNRECORD_MATCH")]
     pub unrecord_match: Vec<String>,
 
     /// Optional JSON dot-path key used to match subscribe and unsubscribe frames.
@@ -175,6 +169,32 @@ pub struct Config {
         default_values_t = [1001, 1006, 1012, 1013]
     )]
     pub handover_close_codes: Vec<u16>,
+
+    /// Interval in milliseconds between protocol WebSocket Ping frames sent to downstream clients
+    /// for dead-peer detection. Set to 0 to disable protocol keepalive pings.
+    #[arg(long, env = "WS_RELAY_WS_PING_INTERVAL_MS", default_value_t = 30_000)]
+    pub ws_ping_interval_ms: u64,
+
+    /// Maximum time in milliseconds to wait for a Pong (or any frame) after sending a protocol
+    /// Ping before closing an idle/dead peer.
+    #[arg(long, env = "WS_RELAY_WS_PONG_TIMEOUT_MS", default_value_t = 10_000)]
+    pub ws_pong_timeout_ms: u64,
+
+    /// Write timeout in milliseconds for WebSocket frame sends before treating the peer as stalled.
+    #[arg(long, env = "WS_RELAY_WS_WRITE_TIMEOUT_MS", default_value_t = 30_000)]
+    pub ws_write_timeout_ms: u64,
+
+    /// TCP keepalive idle time in seconds on accepted and upstream sockets. Set to 0 to disable.
+    #[arg(long, env = "WS_RELAY_TCP_KEEPALIVE_SECS", default_value_t = 30)]
+    pub tcp_keepalive_secs: u64,
+
+    /// TCP keepalive probe interval in seconds on accepted and upstream sockets.
+    #[arg(
+        long,
+        env = "WS_RELAY_TCP_KEEPALIVE_INTERVAL_SECS",
+        default_value_t = 10
+    )]
+    pub tcp_keepalive_interval_secs: u64,
 
     /// Connect retry attempts for idempotent HTTP requests.
     #[arg(long, env = "WS_RELAY_HTTP_RETRY_ATTEMPTS", default_value_t = 3)]
@@ -417,6 +437,11 @@ pub struct RuntimeConfig {
     pub ws_connect_timeout: Duration,
     pub reconnect_stable: Duration,
     pub handover_close_codes: Vec<u16>,
+    pub ws_ping_interval: Option<Duration>,
+    pub ws_pong_timeout: Duration,
+    pub ws_write_timeout: Duration,
+    pub tcp_keepalive_idle: Option<Duration>,
+    pub tcp_keepalive_interval: Duration,
     pub http_retry_attempts: usize,
     pub http_retry_delay: Duration,
     pub health_path: String,
@@ -445,17 +470,13 @@ impl RuntimeConfig {
 
     pub fn from_config(cfg: &Config) -> Result<Self, String> {
         let upstream = UpstreamTarget::parse(&cfg.upstream)?;
-        let record_matchers = cfg
-            .record_match
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| FrameMatcher::parse(s))
+        let record_matchers = expand_matcher_specs(&cfg.record_match)?
+            .into_iter()
+            .map(|s| FrameMatcher::parse(&s))
             .collect::<Result<Vec<_>, _>>()?;
-        let unrecord_matchers = cfg
-            .unrecord_match
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| FrameMatcher::parse(s))
+        let unrecord_matchers = expand_matcher_specs(&cfg.unrecord_match)?
+            .into_iter()
+            .map(|s| FrameMatcher::parse(&s))
             .collect::<Result<Vec<_>, _>>()?;
 
         let is_stream = |m: &FrameMatcher| matches!(m, FrameMatcher::EffectStream(_));
@@ -617,6 +638,15 @@ impl RuntimeConfig {
                 ));
             }
         }
+        if cfg.ws_pong_timeout_ms == 0 {
+            return Err("--ws-pong-timeout-ms must be greater than 0".into());
+        }
+        if cfg.ws_write_timeout_ms == 0 {
+            return Err("--ws-write-timeout-ms must be greater than 0".into());
+        }
+        if cfg.tcp_keepalive_interval_secs == 0 {
+            return Err("--tcp-keepalive-interval-secs must be greater than 0".into());
+        }
 
         Ok(Self {
             upstream,
@@ -647,6 +677,13 @@ impl RuntimeConfig {
             ws_connect_timeout: Duration::from_millis(cfg.ws_connect_timeout_ms.max(1)),
             reconnect_stable: Duration::from_millis(cfg.reconnect_stable_ms),
             handover_close_codes: cfg.handover_close_codes.clone(),
+            ws_ping_interval: (cfg.ws_ping_interval_ms > 0)
+                .then(|| Duration::from_millis(cfg.ws_ping_interval_ms)),
+            ws_pong_timeout: Duration::from_millis(cfg.ws_pong_timeout_ms.max(1)),
+            ws_write_timeout: Duration::from_millis(cfg.ws_write_timeout_ms.max(1)),
+            tcp_keepalive_idle: (cfg.tcp_keepalive_secs > 0)
+                .then(|| Duration::from_secs(cfg.tcp_keepalive_secs)),
+            tcp_keepalive_interval: Duration::from_secs(cfg.tcp_keepalive_interval_secs.max(1)),
             http_retry_attempts: cfg.http_retry_attempts.max(1),
             http_retry_delay: Duration::from_millis(cfg.http_retry_delay_ms.max(1)),
             health_path: cfg.health_path.clone(),
@@ -658,6 +695,68 @@ impl RuntimeConfig {
             hold_cache,
         })
     }
+}
+
+/// Expands raw CLI/env matcher specifications into individual matcher strings.
+///
+/// Supports:
+/// - Repeated CLI flags (`--record-match 'prefix:{"a":1,"b":2}' --record-match 'json:type=sub'`)
+/// - A JSON string array (`'["prefix:{\"a\":1,\"b\":2}","json:type=sub"]'`)
+/// - Comma-separated lists (`'effect-stream:a,effect-stream:b'`), while preserving commas inside
+///   a single `prefix:` spec when the comma is not followed by a known matcher scheme.
+fn expand_matcher_specs(raw_specs: &[String]) -> Result<Vec<String>, String> {
+    let mut expanded = Vec::new();
+    for raw in raw_specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let items: Vec<String> = serde_json::from_str(trimmed).map_err(|err| {
+                format!("invalid JSON array for frame matcher list '{raw}': {err}")
+            })?;
+            for item in items {
+                let item_trimmed = item.trim();
+                if !item_trimmed.is_empty() {
+                    expanded.push(item_trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        // If a single `prefix:` matcher contains commas (for example JSON text) and none of the
+        // subsequent comma-separated parts start with a known scheme, treat it as one matcher
+        // instead of corrupting it by splitting on every comma.
+        if trimmed.starts_with("prefix:") {
+            let parts: Vec<&str> = trimmed.split(',').collect();
+            if parts.len() > 1 {
+                let mut current = parts[0].to_string();
+                for part in &parts[1..] {
+                    let candidate = part.trim_start();
+                    if candidate.starts_with("prefix:")
+                        || candidate.starts_with("json:")
+                        || candidate.starts_with("effect-stream:")
+                    {
+                        expanded.push(current);
+                        current = candidate.to_string();
+                    } else {
+                        current.push(',');
+                        current.push_str(part);
+                    }
+                }
+                if !current.trim().is_empty() {
+                    expanded.push(current);
+                }
+                continue;
+            }
+        }
+        for part in trimmed.split(',') {
+            let part = part.trim();
+            if !part.is_empty() {
+                expanded.push(part.to_string());
+            }
+        }
+    }
+    Ok(expanded)
 }
 
 #[cfg(test)]
@@ -951,6 +1050,9 @@ mod tests {
             ]
             .as_slice(),
             ["--handover-close-codes", "999"].as_slice(),
+            ["--ws-pong-timeout-ms", "0"].as_slice(),
+            ["--ws-write-timeout-ms", "0"].as_slice(),
+            ["--tcp-keepalive-interval-secs", "0"].as_slice(),
         ] {
             assert!(
                 RuntimeConfig::from_config(&Config::parse_from(
@@ -960,5 +1062,52 @@ mod tests {
                 "expected invalid args {bad_args:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn f32_record_matchers_reject_unknown_schemes_and_preserve_commas_in_prefixes() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        // Unknown / mistyped scheme must be rejected at config parse time instead of being
+        // silently treated as a literal prefix.
+        for bad in ["jsn:type=subscribe", "subscribe", "regex:^foo"] {
+            assert!(
+                RuntimeConfig::from_config(&Config::parse_from(
+                    base.into_iter().chain(["--record-match", bad]),
+                ))
+                .is_err(),
+                "expected unknown matcher scheme {bad:?} to be rejected"
+            );
+        }
+
+        // Prefix containing a comma inside JSON is preserved intact as a single matcher.
+        let comma_prefix = r#"prefix:{"type":"subscribe","channel":"alpha""#;
+        let cfg = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--record-match", comma_prefix]),
+        ))
+        .unwrap();
+        assert_eq!(cfg.record_matchers.len(), 1);
+        assert!(cfg.record_matchers[0].matches(
+            &tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"subscribe","channel":"alpha","extra":1}"#.into()
+            ),
+            None
+        ));
+
+        // JSON array syntax allows multiple comma-containing matchers in a single flag/env var.
+        let json_array = r#"["prefix:{\"a\":1,\"b\":2","json:type=subscribe"]"#;
+        let cfg_array = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--record-match", json_array]),
+        ))
+        .unwrap();
+        assert_eq!(cfg_array.record_matchers.len(), 2);
+
+        // Comma-separated known schemes still work for backward compatibility.
+        let cfg_csv = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter()
+                .chain(["--record-match", "json:type=sub,json:type=watch"]),
+        ))
+        .unwrap();
+        assert_eq!(cfg_csv.record_matchers.len(), 2);
     }
 }

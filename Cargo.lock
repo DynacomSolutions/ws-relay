@@ -875,6 +875,7 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-tungstenite",
  "tracing",

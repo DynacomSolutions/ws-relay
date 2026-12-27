@@ -17,7 +17,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::TcpListener;
+use socket2::{SockRef, TcpKeepalive};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -35,6 +36,48 @@ const OVERFLOW_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const OVERFLOW_MAX_BUF_BYTES: usize = MIN_HTTP_MAX_BUF_BYTES;
 const HEALTH_LISTENER_MAX_CONNECTIONS: usize = 32;
 const HEALTH_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_ERR_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const ACCEPT_ERR_BACKOFF_MAX: Duration = Duration::from_millis(500);
+
+/// Applies TCP keepalive settings from `config` to a connected `TcpStream` (best-effort).
+pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, config: &RuntimeConfig) {
+    let Some(idle) = config.tcp_keepalive_idle else {
+        return;
+    };
+    let keepalive = TcpKeepalive::new()
+        .with_time(idle)
+        .with_interval(config.tcp_keepalive_interval);
+    if let Err(err) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        debug!(error = %err, "failed to configure TCP keepalive on socket");
+    }
+}
+
+/// Returns true for transient OS resource-exhaustion errors from `accept()` where immediately
+/// looping would spin CPU at 100% and flood logs.
+pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::OutOfMemory {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        // EMFILE (24 on Linux), ENFILE (23 on Linux), ENOMEM (12), ENOBUFS (105)
+        if matches!(code, 24 | 23 | 12 | 105) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes the next accept-error backoff duration, doubling up to `ACCEPT_ERR_BACKOFF_MAX`.
+pub(crate) fn next_accept_error_backoff(current: Duration) -> Duration {
+    if current.is_zero() {
+        ACCEPT_ERR_BACKOFF_INITIAL
+    } else {
+        current
+            .saturating_mul(2)
+            .clamp(ACCEPT_ERR_BACKOFF_INITIAL, ACCEPT_ERR_BACKOFF_MAX)
+    }
+}
 
 async fn handle_overflow_request(
     req: Request<Incoming>,
@@ -222,6 +265,9 @@ pub async fn serve_with_ticket_store_and_health_listener(
         );
     }
 
+    let mut main_accept_backoff = Duration::ZERO;
+    let mut health_accept_backoff = Duration::ZERO;
+
     loop {
         while connections.try_join_next().is_some() {}
 
@@ -246,8 +292,10 @@ pub async fn serve_with_ticket_store_and_health_listener(
             } => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
+                        health_accept_backoff = Duration::ZERO;
                         if let Ok(health_permit) = Arc::clone(&health_semaphore).try_acquire_owned() {
                             let _ = stream.set_nodelay(true);
+                            apply_tcp_keepalive(&stream, &config);
                             let cfg = Arc::clone(&config);
                             let sem = Arc::clone(&conn_semaphore);
                             let mut conn_shutdown = shutdown_rx.clone();
@@ -308,15 +356,34 @@ pub async fn serve_with_ticket_store_and_health_listener(
                         }
                     }
                     Err(err) => {
-                        warn!(error = %err, "failed to accept tcp connection on health listener");
+                        let backoff = next_accept_error_backoff(health_accept_backoff);
+                        health_accept_backoff = backoff;
+                        let transient = is_transient_accept_error(&err);
+                        warn!(
+                            error = %err,
+                            transient,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "failed to accept tcp connection on health listener; backing off"
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    info!("shutdown signal received; draining active connections");
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
+                        main_accept_backoff = Duration::ZERO;
                         if let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() {
                             let _ = stream.set_nodelay(true);
+                            apply_tcp_keepalive(&stream, &config);
                             let cfg = Arc::clone(&config);
                             let m = Arc::clone(&metrics);
                             let ts = ticket_store.clone();
@@ -446,7 +513,24 @@ pub async fn serve_with_ticket_store_and_health_listener(
                         }
                     }
                     Err(err) => {
-                        warn!(error = %err, "failed to accept tcp connection");
+                        let backoff = next_accept_error_backoff(main_accept_backoff);
+                        main_accept_backoff = backoff;
+                        let transient = is_transient_accept_error(&err);
+                        warn!(
+                            error = %err,
+                            transient,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "failed to accept tcp connection; backing off"
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    info!("shutdown signal received; draining active connections");
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -531,4 +615,73 @@ pub async fn serve_with_ticket_store_and_health_listener(
         info!("ws-relay shutdown completed after drain timeout");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use clap::Parser;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn f24_accept_error_classification_and_backoff_cap() {
+        for raw_err in [
+            std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+            #[cfg(unix)]
+            std::io::Error::from_raw_os_error(24), // EMFILE
+            #[cfg(unix)]
+            std::io::Error::from_raw_os_error(23), // ENFILE
+            #[cfg(unix)]
+            std::io::Error::from_raw_os_error(12), // ENOMEM
+            #[cfg(unix)]
+            std::io::Error::from_raw_os_error(105), // ENOBUFS
+        ] {
+            assert!(
+                is_transient_accept_error(&raw_err),
+                "expected {raw_err:?} to be classified as transient"
+            );
+        }
+
+        assert!(!is_transient_accept_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+
+        let mut d = Duration::ZERO;
+        d = next_accept_error_backoff(d);
+        assert_eq!(d, ACCEPT_ERR_BACKOFF_INITIAL);
+        d = next_accept_error_backoff(d);
+        assert_eq!(d, ACCEPT_ERR_BACKOFF_INITIAL * 2);
+        for _ in 0..20 {
+            d = next_accept_error_backoff(d);
+        }
+        assert_eq!(d, ACCEPT_ERR_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn f18_apply_tcp_keepalive_sets_socket_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let stream = client.unwrap();
+        let _server = server.unwrap();
+
+        let cfg = RuntimeConfig::from_config(&Config::parse_from([
+            "ws-relay",
+            "--upstream",
+            "http://127.0.0.1:3773",
+            "--tcp-keepalive-secs",
+            "15",
+            "--tcp-keepalive-interval-secs",
+            "5",
+        ]))
+        .unwrap();
+
+        apply_tcp_keepalive(&stream, &cfg);
+        let sock_ref = socket2::SockRef::from(&stream);
+        assert!(
+            sock_ref.keepalive().unwrap(),
+            "SO_KEEPALIVE must be enabled on relayed sockets"
+        );
+    }
 }

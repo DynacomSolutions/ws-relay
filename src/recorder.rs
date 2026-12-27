@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tracing::warn;
 
 /// Copies a message payload into a right-sized standalone allocation so small
 /// frames sliced from tungstenite's large read buffer do not pin that buffer.
@@ -80,7 +81,9 @@ impl FrameMatcher {
         if trimmed.is_empty() {
             return Err("frame matcher cannot be empty".to_string());
         }
-        Ok(Self::Prefix(trimmed.to_string()))
+        Err(format!(
+            "unknown frame matcher scheme in '{spec}': expected 'prefix:<text>', 'json:<dot.path>=<value>', or 'effect-stream:<tag>'"
+        ))
     }
 
     pub fn matches(&self, msg: &Message, parsed_json: Option<&Value>) -> bool {
@@ -318,6 +321,341 @@ struct RecordedEntry {
     key: Option<String>,
     message: Message,
     size: usize,
+    /// For `orchestration.subscribeThread` subscriptions, tracks the latest delivered sequence
+    /// cursor in O(1) without re-parsing `message` on every upstream `Chunk`. Applied lazily at
+    /// `replay_frames()` time.
+    thread_cursor: Option<ThreadCursorState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThreadCursorState {
+    initial_after_sequence: Option<u64>,
+    latest_sequence: Option<u64>,
+}
+
+impl ThreadCursorState {
+    fn effective_sequence(&self) -> Option<u64> {
+        match (self.initial_after_sequence, self.latest_sequence) {
+            (Some(init), Some(latest)) => Some(init.max(latest)),
+            (None, Some(latest)) => Some(latest),
+            (Some(init), None) => Some(init),
+            (None, None) => None,
+        }
+    }
+
+    fn advance(&mut self, sequence: u64) {
+        if self.effective_sequence().is_none_or(|cur| cur < sequence) {
+            self.latest_sequence = Some(sequence);
+        }
+    }
+}
+
+/// Minimal typed probe for `orchestration.subscribeThread` requests so we detect eligibility and
+/// any initial `afterSequence` in O(1) memory without building a `serde_json::Value` DOM.
+#[derive(Deserialize)]
+struct SubscribeThreadProbe {
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    tag: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_subscribe_thread_payload")]
+    payload: Option<SubscribeThreadPayload>,
+}
+
+struct SubscribeThreadPayload {
+    has_thread_id: bool,
+    after_sequence: Option<u64>,
+}
+
+fn deserialize_subscribe_thread_payload<'de, D>(
+    deserializer: D,
+) -> Result<Option<SubscribeThreadPayload>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct RawPayload {
+        #[serde(
+            rename = "threadId",
+            default,
+            deserialize_with = "deserialize_optional_string"
+        )]
+        thread_id: Option<String>,
+        #[serde(
+            rename = "afterSequence",
+            default,
+            deserialize_with = "deserialize_optional_u64"
+        )]
+        after_sequence: Option<u64>,
+    }
+
+    struct PayloadVisitor;
+
+    impl<'de> Visitor<'de> for PayloadVisitor {
+        type Value = Option<SubscribeThreadPayload>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object or any other value")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let raw = RawPayload::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            Ok(Some(SubscribeThreadPayload {
+                has_thread_id: raw.thread_id.is_some(),
+                after_sequence: raw.after_sequence,
+            }))
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(PayloadVisitor)
+}
+
+fn detect_thread_cursor_state(msg: &Message) -> Option<ThreadCursorState> {
+    let Message::Text(text) = msg else {
+        return None;
+    };
+    if !text.contains("orchestration.subscribeThread") {
+        return None;
+    }
+    let probe = serde_json::from_str::<SubscribeThreadProbe>(text).ok()?;
+    if probe.tag.as_deref() != Some("orchestration.subscribeThread") {
+        return None;
+    }
+    let payload = probe.payload?;
+    if !payload.has_thread_id {
+        return None;
+    }
+    Some(ThreadCursorState {
+        initial_after_sequence: payload.after_sequence,
+        latest_sequence: None,
+    })
+}
+
+/// Applies `afterSequence` to a recorded `orchestration.subscribeThread` JSON request without
+/// building a `serde_json::Value` DOM tree, using a single-pass JSON string splice over the
+/// top-level `"payload"` object.
+fn splice_thread_cursor_json(request: &str, sequence: u64) -> Option<String> {
+    let bytes = request.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+
+    // Locate the top-level `"payload"` object value.
+    let (payload_start, payload_end) = loop {
+        i = skip_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b'}') | None => return None,
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b'"') => {
+                let (key_str, next_i) = parse_json_string(request, i)?;
+                i = skip_ws(bytes, next_i);
+                if bytes.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = skip_ws(bytes, i + 1);
+                let val_start = i;
+                let val_end = skip_json_value(bytes, val_start)?;
+                if key_str == "payload" {
+                    if bytes.get(val_start) != Some(&b'{') {
+                        return None;
+                    }
+                    break (val_start, val_end);
+                }
+                i = val_end;
+            }
+            _ => return None,
+        }
+    };
+
+    // Scan top-level fields of the `payload` object to find an existing `"afterSequence"` value
+    // span, or note the closing `}` position for insertion.
+    let mut j = payload_start + 1;
+    let mut has_any_field = false;
+    let mut existing_val_span: Option<(usize, usize)> = None;
+    loop {
+        j = skip_ws(bytes, j);
+        match bytes.get(j) {
+            Some(b'}') => break,
+            Some(b',') => {
+                j += 1;
+                continue;
+            }
+            Some(b'"') => {
+                has_any_field = true;
+                let (key_str, next_j) = parse_json_string(request, j)?;
+                j = skip_ws(bytes, next_j);
+                if bytes.get(j) != Some(&b':') {
+                    return None;
+                }
+                j = skip_ws(bytes, j + 1);
+                let val_start = j;
+                let val_end = skip_json_value(bytes, val_start)?;
+                if key_str == "afterSequence" {
+                    existing_val_span = Some((val_start, val_end));
+                }
+                j = val_end;
+            }
+            _ => return None,
+        }
+    }
+
+    let seq_str = sequence.to_string();
+    if let Some((start, end)) = existing_val_span {
+        let mut out = String::with_capacity(request.len() - (end - start) + seq_str.len());
+        out.push_str(&request[..start]);
+        out.push_str(&seq_str);
+        out.push_str(&request[end..]);
+        Some(out)
+    } else {
+        // Insert before the payload's closing `}` (at `payload_end - 1`).
+        let close_brace = payload_end.checked_sub(1)?;
+        if bytes.get(close_brace) != Some(&b'}') {
+            return None;
+        }
+        let insertion = if has_any_field {
+            format!(r#","afterSequence":{seq_str}"#)
+        } else {
+            format!(r#""afterSequence":{seq_str}"#)
+        };
+        let mut out = String::with_capacity(request.len() + insertion.len());
+        out.push_str(&request[..close_brace]);
+        out.push_str(&insertion);
+        out.push_str(&request[close_brace..]);
+        Some(out)
+    }
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn parse_json_string(src: &str, start: usize) -> Option<(std::borrow::Cow<'_, str>, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if !has_escape {
+                    return Some((std::borrow::Cow::Borrowed(&src[start + 1..i]), i + 1));
+                }
+                let unescaped: String = serde_json::from_str(&src[start..=i]).ok()?;
+                return Some((std::borrow::Cow::Owned(unescaped), i + 1));
+            }
+            b'\\' => {
+                has_escape = true;
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => {
+            let mut i = start + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => return Some(i + 1),
+                    b'\\' => i += 2,
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            let mut in_str = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            // Number, true, false, null.
+            let mut i = start;
+            while let Some(&b) = bytes.get(i) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start { Some(i) } else { None }
+        }
+    }
 }
 
 /// Records subscribe frames for replay after an upstream reconnect.
@@ -330,6 +668,7 @@ pub struct FrameRecorder {
     max_recorded: usize,
     max_recorded_bytes: usize,
     total_recorded_bytes: usize,
+    evicted_count: u64,
     entries: Vec<RecordedEntry>,
     max_in_flight_requests: usize,
     max_in_flight_request_bytes: usize,
@@ -369,6 +708,7 @@ impl FrameRecorder {
             max_recorded: max_recorded.max(1),
             max_recorded_bytes,
             total_recorded_bytes: 0,
+            evicted_count: 0,
             entries: Vec::new(),
             max_in_flight_requests: DEFAULT_MAX_IN_FLIGHT_REQUESTS,
             max_in_flight_request_bytes: DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
@@ -450,22 +790,29 @@ impl FrameRecorder {
     /// Returns `Ok(true)` if the frame carried at least one non-subscription `Request`.
     pub fn commit_sent_request(
         &mut self,
-        pending: PendingRpcEvents,
+        pending: &PendingRpcEvents,
     ) -> Result<bool, InFlightLimitExceeded> {
         for id in &pending.removed {
             self.remove_in_flight(id);
         }
-        for id in pending.added {
-            self.insert_in_flight(id)?;
+        for id in &pending.added {
+            self.insert_in_flight(id.clone())?;
         }
         Ok(pending.had_request)
+    }
+
+    /// Rolls back `added` in-flight request IDs for a frame that failed before reaching upstream.
+    pub fn rollback_sent_request(&mut self, pending: &PendingRpcEvents) {
+        for id in &pending.added {
+            self.remove_in_flight(id);
+        }
     }
 
     /// Updates in-flight tracking for a client RPC frame (`Request` adds, `Interrupt` clears).
     /// Returns `Ok(true)` if the frame carried at least one non-subscription `Request`.
     pub fn track_sent_request(&mut self, msg: &Message) -> Result<bool, InFlightLimitExceeded> {
         let pending = self.prepare_sent_request(msg)?;
-        self.commit_sent_request(pending)
+        self.commit_sent_request(&pending)
     }
 
     pub fn in_flight_request_count(&self) -> usize {
@@ -602,22 +949,76 @@ impl FrameRecorder {
         else {
             return;
         };
-        if let Message::Text(request) = &entry.message
-            && let Ok(mut rpc) = serde_json::from_str::<Value>(request)
-            && rpc["tag"] == "orchestration.subscribeThread"
-            && rpc["payload"]["threadId"].is_string()
-            && rpc["payload"]["afterSequence"]
-                .as_u64()
-                .is_none_or(|n| n < sequence)
+        if let Some(ref mut cursor) = entry.thread_cursor {
+            cursor.advance(sequence);
+        }
+    }
+
+    /// Takes the number of recorded subscriptions evicted since the last call.
+    pub fn take_evicted_count(&mut self) -> u64 {
+        std::mem::take(&mut self.evicted_count)
+    }
+
+    /// Checks whether `msg` cancels an already-recorded pre-gap subscription (either via an Effect
+    /// RPC `Interrupt` for a recorded `requestId`, or an `unrecord_match` matching a recorded key).
+    ///
+    /// If so, removes that pre-gap subscription from the recorder and returns `true` so neither the
+    /// cancelled pre-gap subscription nor the redundant cancel frame needs to be sent to the new
+    /// upstream. Does NOT record new subscriptions, preserving F-13 client ordering during handover
+    /// gaps.
+    pub fn observe_unrecord_only(&mut self, msg: &Message) -> bool {
+        if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
+            return false;
+        }
+        if self.entries.is_empty() {
+            return false;
+        }
+
+        // Effect RPC Interrupt cancelling a pre-gap recorded stream.
+        if self.effect_streams
+            && let Message::Text(text) = msg
+            && text.trim_start().starts_with('{')
+            && text.contains("\"_tag\"")
+            && text.contains("\"Interrupt\"")
+            && let Ok(env) = serde_json::from_str::<RpcEnvelope>(text)
+            && env.kind.as_deref() == Some("Interrupt")
+            && let Some(id) = env.request_id.as_deref()
         {
-            rpc["payload"]["afterSequence"] = Value::from(sequence);
-            let updated = rpc.to_string();
-            let total = self.total_recorded_bytes - entry.size + updated.len();
-            if total <= self.max_recorded_bytes {
-                self.total_recorded_bytes = total;
-                entry.size = updated.len();
-                entry.message = Message::Text(updated.into());
+            self.remove_in_flight(id);
+            if self.forget_rpc_id(id) {
+                return true;
             }
+        }
+
+        if self.unrecord_matchers.is_empty() {
+            return false;
+        }
+
+        let json_val: Option<Value> = match msg {
+            Message::Text(text) if text.trim_start().starts_with('{') => {
+                serde_json::from_str(text).ok()
+            }
+            _ => None,
+        };
+        if !self
+            .unrecord_matchers
+            .iter()
+            .any(|m| m.matches(msg, json_val.as_ref()))
+        {
+            return false;
+        }
+
+        if self.key_path.is_some() {
+            let Some(key) = self.extract_key(json_val.as_ref()) else {
+                return false;
+            };
+            let before = self.entries.len();
+            self.retain_entries(|entry| entry.key.as_deref() != Some(key.as_str()));
+            self.entries.len() < before
+        } else {
+            self.entries.clear();
+            self.total_recorded_bytes = 0;
+            true
         }
     }
 
@@ -650,12 +1051,26 @@ impl FrameRecorder {
             }
             let removed = self.entries.remove(0);
             self.total_recorded_bytes = self.total_recorded_bytes.saturating_sub(removed.size);
+            self.evicted_count += 1;
+            warn!(
+                evicted_key = removed.key.as_deref().unwrap_or("<unkeyed>"),
+                evicted_bytes = removed.size,
+                max_recorded = self.max_recorded,
+                max_recorded_bytes = self.max_recorded_bytes,
+                "recorder evicted oldest live subscription to stay within cap"
+            );
         }
+        let thread_cursor = if self.effect_streams {
+            detect_thread_cursor_state(msg)
+        } else {
+            None
+        };
         self.total_recorded_bytes += size;
         self.entries.push(RecordedEntry {
             key,
             message: detach_message(msg),
             size,
+            thread_cursor,
         });
     }
 
@@ -911,8 +1326,30 @@ impl FrameRecorder {
         self.observe_with_value(msg, size, parsed_obj)
     }
 
-    pub fn replay_frames(&self) -> Vec<Message> {
-        self.entries.iter().map(|e| e.message.clone()).collect()
+    pub fn replay_frames(&mut self) -> Vec<Message> {
+        let mut total = self.total_recorded_bytes;
+        let max_bytes = self.max_recorded_bytes;
+        let mut out = Vec::with_capacity(self.entries.len());
+        for entry in &mut self.entries {
+            if let Some(ref mut cursor) = entry.thread_cursor
+                && let Some(seq) = cursor.latest_sequence
+                && cursor.initial_after_sequence.is_none_or(|init| init < seq)
+                && let Message::Text(request) = &entry.message
+                && let Some(updated) = splice_thread_cursor_json(request, seq)
+            {
+                let new_total = total.saturating_sub(entry.size) + updated.len();
+                if new_total <= max_bytes {
+                    total = new_total;
+                    entry.size = updated.len();
+                    entry.message = Message::Text(updated.into());
+                    cursor.initial_after_sequence = Some(seq);
+                    cursor.latest_sequence = None;
+                }
+            }
+            out.push(entry.message.clone());
+        }
+        self.total_recorded_bytes = total;
+        out
     }
 
     pub fn total_recorded_bytes(&self) -> usize {
@@ -1009,6 +1446,26 @@ impl GlobalHandoverBufferBudget {
     }
 }
 
+/// Detailed outcome of pushing a client frame into [`FrameBuffer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferPushOutcome {
+    /// Frame was buffered cleanly with no drops.
+    Buffered,
+    /// Frame was buffered after evicting one or more older frames.
+    BufferedWithEvictions {
+        evicted_frames: u64,
+        evicted_messages: Vec<Message>,
+    },
+    /// Frame can never fit because it exceeds `max_bytes`, `global_budget.max_bytes()`, or
+    /// `max_frames == 0`.
+    FrameTooLarge { size: usize, limit: usize },
+    /// Global handover buffer budget could not reserve space for this frame.
+    GlobalBudgetExhausted {
+        evicted_frames: u64,
+        evicted_messages: Vec<Message>,
+    },
+}
+
 /// Bounded queue for client frames received while upstream is reconnecting.
 #[derive(Debug)]
 pub struct FrameBuffer {
@@ -1044,42 +1501,72 @@ impl FrameBuffer {
         }
     }
 
-    /// Pushes a frame into the buffer. Returns the number of dropped frames.
-    pub fn push(&mut self, msg: Message) -> u64 {
+    /// Pushes a frame into the buffer and returns a detailed [`BufferPushOutcome`].
+    pub fn push_checked(&mut self, msg: Message) -> BufferPushOutcome {
         let size = message_byte_len(&msg);
-        if self.max_frames == 0 || size > self.max_bytes {
-            return 1;
+        if self.max_frames == 0 {
+            return BufferPushOutcome::FrameTooLarge { size, limit: 0 };
+        }
+        if size > self.max_bytes {
+            return BufferPushOutcome::FrameTooLarge {
+                size,
+                limit: self.max_bytes,
+            };
         }
         if let Some(ref budget) = self.global_budget
             && size > budget.max_bytes()
         {
-            return 1;
+            return BufferPushOutcome::FrameTooLarge {
+                size,
+                limit: budget.max_bytes(),
+            };
         }
 
-        let mut dropped = 0u64;
+        let mut evicted_messages = Vec::new();
         while self.frames.len() >= self.max_frames
             || self.total_bytes.saturating_add(size) > self.max_bytes
         {
-            if let Some((_, old_size)) = self.frames.pop_front() {
+            if let Some((old_msg, old_size)) = self.frames.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(old_size);
                 if let Some(ref budget) = self.global_budget {
                     budget.release(old_size);
                 }
-                dropped += 1;
+                evicted_messages.push(old_msg);
             } else {
                 break;
             }
         }
 
+        let evicted_frames = evicted_messages.len() as u64;
         if let Some(ref budget) = self.global_budget
             && !budget.try_reserve(size)
         {
-            return dropped + 1;
+            return BufferPushOutcome::GlobalBudgetExhausted {
+                evicted_frames,
+                evicted_messages,
+            };
         }
 
         self.total_bytes += size;
         self.frames.push_back((detach_message(&msg), size));
-        dropped
+        if evicted_frames > 0 {
+            BufferPushOutcome::BufferedWithEvictions {
+                evicted_frames,
+                evicted_messages,
+            }
+        } else {
+            BufferPushOutcome::Buffered
+        }
+    }
+
+    /// Pushes a frame into the buffer. Returns the number of dropped frames.
+    pub fn push(&mut self, msg: Message) -> u64 {
+        match self.push_checked(msg) {
+            BufferPushOutcome::Buffered => 0,
+            BufferPushOutcome::BufferedWithEvictions { evicted_frames, .. } => evicted_frames,
+            BufferPushOutcome::FrameTooLarge { .. } => 1,
+            BufferPushOutcome::GlobalBudgetExhausted { evicted_frames, .. } => evicted_frames + 1,
+        }
     }
 
     pub fn front(&self) -> Option<&Message> {
@@ -2260,7 +2747,7 @@ mod tests {
         let (outcome, pending) = recorder.observe_and_prepare(&req_msg).unwrap();
         assert_eq!(outcome, ObserveOutcome::Ignored);
         assert!(pending.has_request());
-        assert_eq!(recorder.commit_sent_request(pending), Ok(true));
+        assert_eq!(recorder.commit_sent_request(&pending), Ok(true));
         assert_eq!(recorder.in_flight_request_count(), 1);
 
         #[cfg(target_os = "linux")]
@@ -2389,6 +2876,125 @@ mod tests {
                 assert_eq!(t.as_str(), r#"{"type":"sub"}"#);
             }
             other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f26_splice_thread_cursor_updates_without_dom_parsing_and_handles_large_subs() {
+        // Insert afterSequence into payload without one (with escaped quotes and nested objects).
+        let raw_insert = r#"{"_tag":"Request","id":"7","tag":"orchestration.subscribeThread","payload":{"threadId":"t-\"1\"","meta":{"nested":"}"}}}"#;
+        let spliced = splice_thread_cursor_json(raw_insert, 42).unwrap();
+        let parsed: Value = serde_json::from_str(&spliced).unwrap();
+        assert_eq!(parsed["payload"]["afterSequence"], 42);
+        assert_eq!(parsed["payload"]["threadId"], "t-\"1\"");
+        assert_eq!(parsed["payload"]["meta"]["nested"], "}");
+
+        // Replace existing afterSequence in place.
+        let raw_replace = r#"{"_tag":"Request","id":"7","tag":"orchestration.subscribeThread","payload":{"threadId":"t-1","afterSequence":10}}"#;
+        let replaced = splice_thread_cursor_json(raw_replace, 999).unwrap();
+        let parsed2: Value = serde_json::from_str(&replaced).unwrap();
+        assert_eq!(parsed2["payload"]["afterSequence"], 999);
+
+        // Insert into empty payload object `{}`.
+        let raw_empty =
+            r#"{"_tag":"Request","id":"8","tag":"orchestration.subscribeThread","payload":{}}"#;
+        let spliced_empty = splice_thread_cursor_json(raw_empty, 5).unwrap();
+        let parsed3: Value = serde_json::from_str(&spliced_empty).unwrap();
+        assert_eq!(parsed3["payload"]["afterSequence"], 5);
+
+        // Large ~200 KiB recorded subscription updated across 100 chunks: cursor advances O(1)
+        // per chunk and splices lazily on replay_frames() while keeping total_recorded_bytes exact.
+        let pad = "x".repeat(200_000);
+        let big_sub = Message::Text(
+            format!(
+                r#"{{"_tag":"Request","id":"big-1","tag":"orchestration.subscribeThread","payload":{{"threadId":"t-big","pad":"{pad}"}}}}"#
+            )
+            .into(),
+        );
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:orchestration.subscribeThread").unwrap()],
+            vec![],
+            None,
+            16,
+            262_144,
+        );
+        assert_eq!(recorder.observe(&big_sub), ObserveOutcome::Recorded);
+        for seq in 1..=100u64 {
+            let chunk = Message::Text(
+                format!(
+                    r#"{{"_tag":"Chunk","requestId":"big-1","values":[{{"kind":"event","sequence":{seq}}}]}}"#
+                )
+                .into(),
+            );
+            recorder.observe_upstream(&chunk);
+        }
+        let replayed = recorder.replay_frames();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(
+            recorder.total_recorded_bytes(),
+            replayed.iter().map(Message::len).sum::<usize>()
+        );
+        let replayed_json: Value = serde_json::from_str(replayed[0].to_text().unwrap()).unwrap();
+        assert_eq!(replayed_json["payload"]["afterSequence"], 100);
+    }
+
+    #[test]
+    fn f27_exit_frame_over_256kib_clears_subscription_and_eviction_increments_counter() {
+        let mut recorder = FrameRecorder::new(
+            vec![FrameMatcher::parse("effect-stream:orchestration.subscribeThread").unwrap()],
+            vec![],
+            None,
+            2,
+            262_144,
+        );
+        let sub1 = Message::Text(
+            r#"{"_tag":"Request","id":"sub-1","tag":"orchestration.subscribeThread","payload":{"threadId":"t1"}}"#.into(),
+        );
+        let sub2 = Message::Text(
+            r#"{"_tag":"Request","id":"sub-2","tag":"orchestration.subscribeThread","payload":{"threadId":"t2"}}"#.into(),
+        );
+        let sub3 = Message::Text(
+            r#"{"_tag":"Request","id":"sub-3","tag":"orchestration.subscribeThread","payload":{"threadId":"t3"}}"#.into(),
+        );
+        assert_eq!(recorder.observe(&sub1), ObserveOutcome::Recorded);
+        assert_eq!(recorder.observe(&sub2), ObserveOutcome::Recorded);
+        assert_eq!(recorder.take_evicted_count(), 0);
+
+        // Recording a 3rd subscription with max_recorded=2 evicts sub-1 and increments counter.
+        assert_eq!(recorder.observe(&sub3), ObserveOutcome::Recorded);
+        assert_eq!(recorder.take_evicted_count(), 1);
+        assert_eq!(recorder.take_evicted_count(), 0);
+
+        // An Exit frame > 256 KiB must still clear sub-2 from the recorder.
+        let huge_payload = "z".repeat(300_000);
+        let huge_exit = Message::Text(
+            format!(
+                r#"{{"_tag":"Exit","requestId":"sub-2","exit":{{"_tag":"Success","value":"{huge_payload}"}}}}"#
+            )
+            .into(),
+        );
+        assert!(huge_exit.len() > 262_144);
+        recorder.observe_upstream(&huge_exit);
+
+        let replayed = recorder.replay_frames();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0], sub3);
+    }
+
+    #[test]
+    fn f32_frame_matcher_rejects_unknown_schemes() {
+        for bad in [
+            "jsn:type=subscribe",
+            "plain-prefix-without-scheme",
+            "unknown:foo",
+            "prefix:",
+            "json:noequals",
+            "effect-stream:",
+        ] {
+            assert!(
+                FrameMatcher::parse(bad).is_err(),
+                "expected {bad:?} to be rejected by FrameMatcher::parse"
+            );
         }
     }
 }
