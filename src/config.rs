@@ -176,11 +176,13 @@ pub struct Config {
     )]
     pub handover_close_codes: Vec<u16>,
 
-    /// Connect retry attempts for idempotent HTTP requests.
+    /// Legacy retry count flag retained for CLI compatibility; idempotent HTTP retries use
+    /// bounded exponential backoff across the full `--reconnect-timeout-ms` handover window.
     #[arg(long, env = "WS_RELAY_HTTP_RETRY_ATTEMPTS", default_value_t = 3)]
     pub http_retry_attempts: usize,
 
-    /// Initial retry delay in milliseconds for idempotent HTTP connect retries.
+    /// Initial retry delay in milliseconds for idempotent HTTP retries (doubles up to
+    /// `--reconnect-max-ms` until `--reconnect-timeout-ms` expires).
     #[arg(long, env = "WS_RELAY_HTTP_RETRY_DELAY_MS", default_value_t = 50)]
     pub http_retry_delay_ms: u64,
 

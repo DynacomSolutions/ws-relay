@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
     ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, COOKIE, HOST,
-    HeaderName, HeaderValue, ORIGIN,
+    HeaderName, HeaderValue, ORIGIN, PROXY_AUTHORIZATION,
 };
 use http::{HeaderMap, Method, StatusCode};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Default maximum number of cached `GET`/`HEAD` entries retained in memory.
 pub const DEFAULT_MAX_GET_ENTRIES: usize = 256;
@@ -15,55 +16,97 @@ pub const DEFAULT_MAX_GET_ENTRIES: usize = 256;
 /// Default maximum number of cached `OPTIONS` CORS preflight variants retained in memory.
 pub const DEFAULT_MAX_OPTIONS_ENTRIES: usize = 256;
 
+/// Default maximum number of concurrent background hold-cache refreshes allowed in flight.
+pub const DEFAULT_MAX_CONCURRENT_REFRESHES: usize = 64;
+
 /// Cache key distinguishing regular GET/HEAD hold-cache entries from CORS `OPTIONS` preflight
-/// variants so differing `Host` / `X-Forwarded-Host` / `Origin` / requested method / requested
+/// variants so differing `Host` / `X-Forwarded-*` / `Origin` / requested method / requested
 /// headers never cross-contaminate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HoldCacheKey {
-    /// Shared unauthenticated GET/HEAD response keyed by path and normalized host/origin headers.
+    /// Shared unauthenticated GET/HEAD response keyed by path and normalized host/forwarding/origin headers.
     GetHead {
         path: String,
         host: Option<String>,
         x_forwarded_host: Option<String>,
+        x_forwarded_proto: Option<String>,
+        x_forwarded_port: Option<String>,
         origin: Option<String>,
     },
-    /// CORS preflight `OPTIONS` response keyed by path and normalized CORS request headers.
+    /// CORS preflight `OPTIONS` response keyed by path, host/forwarding, and normalized CORS request headers.
     Options {
         path: String,
+        host: Option<String>,
+        x_forwarded_host: Option<String>,
+        x_forwarded_proto: Option<String>,
+        x_forwarded_port: Option<String>,
         origin: Option<String>,
         request_method: Option<String>,
         request_headers: Option<String>,
     },
 }
 
+const BYPASS_CREDENTIAL_HEADERS: [&str; 6] = [
+    "dpop",
+    "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+];
+
 impl HoldCacheKey {
     /// Builds a cache key for a hold-cache-eligible request.
     ///
     /// Returns `None` if:
-    /// - a `GET`/`HEAD` request carries `Authorization` or `Cookie` headers (never share
-    ///   authenticated responses across callers);
+    /// - any request carries the RFC 7239 `Forwarded` header (bypassed to avoid unkeyed parameter poisoning);
+    /// - a `GET`/`HEAD` request carries authentication/credential headers (`Authorization`,
+    ///   `Cookie`, `Proxy-Authorization`, `DPoP`, `X-Api-Key`, `X-Auth-Token`, `X-Access-Token`,
+    ///   `X-Csrf-Token`, `X-Xsrf-Token`);
     /// - any request carries malformed (non-UTF-8) or duplicate key headers (`Host`,
-    ///   `X-Forwarded-Host`, `Origin`, `Access-Control-Request-Method`).
+    ///   `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, `Origin`,
+    ///   `Access-Control-Request-Method`).
     pub fn for_request(method: &Method, path: &str, headers: &HeaderMap) -> Option<Self> {
+        if headers.contains_key("forwarded") {
+            return None;
+        }
+        let host = normalize_single_lowercase(headers, &HOST)?;
+        let x_forwarded_host =
+            normalize_single_lowercase(headers, &HeaderName::from_static("x-forwarded-host"))?;
+        let x_forwarded_proto =
+            normalize_single_lowercase(headers, &HeaderName::from_static("x-forwarded-proto"))?;
+        let x_forwarded_port =
+            normalize_single_lowercase(headers, &HeaderName::from_static("x-forwarded-port"))?;
+        let origin = normalize_origin(headers)?;
+
         if *method == Method::OPTIONS {
             Some(Self::Options {
                 path: path.to_string(),
-                origin: normalize_origin(headers)?,
+                host,
+                x_forwarded_host,
+                x_forwarded_proto,
+                x_forwarded_port,
+                origin,
                 request_method: normalize_request_method(headers)?,
                 request_headers: normalize_request_headers(headers)?,
             })
         } else {
-            if headers.contains_key(AUTHORIZATION) || headers.contains_key(COOKIE) {
+            if headers.contains_key(AUTHORIZATION)
+                || headers.contains_key(COOKIE)
+                || headers.contains_key(PROXY_AUTHORIZATION)
+                || BYPASS_CREDENTIAL_HEADERS
+                    .iter()
+                    .any(|name| headers.contains_key(*name))
+            {
                 return None;
             }
             Some(Self::GetHead {
                 path: path.to_string(),
-                host: normalize_single_lowercase(headers, &HOST)?,
-                x_forwarded_host: normalize_single_lowercase(
-                    headers,
-                    &HeaderName::from_static("x-forwarded-host"),
-                )?,
-                origin: normalize_origin(headers)?,
+                host,
+                x_forwarded_host,
+                x_forwarded_proto,
+                x_forwarded_port,
+                origin,
             })
         }
     }
@@ -184,26 +227,66 @@ struct StoreEntry {
     seq: u64,
 }
 
+/// Result published by a singleflight hold-cache refresh leader to coalesced followers.
+#[derive(Debug, Clone)]
+pub enum RefreshOutcome {
+    /// Upstream returned a cacheable response that was inserted into the store.
+    Cached(CachedResponse),
+    /// Upstream responded with a non-cacheable response (e.g., 4xx/5xx, `no-store`, or oversized).
+    NotCached,
+    /// Upstream failed or was unreachable.
+    Failed,
+}
+
+/// Role assigned to a caller attempting to refresh a cached key.
+#[derive(Debug)]
+pub enum RefreshRole {
+    /// Caller owns the in-flight refresh and must resolve `RefreshGuard` on completion.
+    Leader(Box<RefreshGuard>),
+    /// Another caller is already refreshing this key; await the receiver up to `fallback_after`.
+    Follower(watch::Receiver<Option<RefreshOutcome>>),
+    /// All concurrent background refresh permits are in use.
+    Saturated,
+}
+
 #[derive(Debug)]
 struct StoreState {
     entries: HashMap<HoldCacheKey, StoreEntry>,
-    inflight_refreshes: HashSet<HoldCacheKey>,
+    inflight_refreshes: HashMap<HoldCacheKey, Arc<watch::Sender<Option<RefreshOutcome>>>>,
     max_get_entries: usize,
     max_options_entries: usize,
     next_seq: u64,
 }
 
-/// RAII guard that removes a key from `inflight_refreshes` when a background refresh completes.
+/// RAII guard that removes a key from `inflight_refreshes`, notifies coalesced followers, and
+/// releases the concurrency semaphore permit when a refresh finishes or is aborted.
 #[derive(Debug)]
 pub struct RefreshGuard {
     store: Arc<HoldCacheStore>,
     key: HoldCacheKey,
+    tx: Option<Arc<watch::Sender<Option<RefreshOutcome>>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl RefreshGuard {
+    /// Completes the refresh with an explicit outcome and wakes any coalesced followers.
+    pub fn finish(mut self, outcome: RefreshOutcome) {
+        if let Ok(mut guard) = self.store.state.write() {
+            guard.inflight_refreshes.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
 }
 
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.store.state.write() {
-            guard.inflight_refreshes.remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut guard) = self.store.state.write() {
+                guard.inflight_refreshes.remove(&self.key);
+            }
+            let _ = tx.send(Some(RefreshOutcome::Failed));
         }
     }
 }
@@ -212,6 +295,7 @@ impl Drop for RefreshGuard {
 #[derive(Debug)]
 pub struct HoldCacheStore {
     state: RwLock<StoreState>,
+    refresh_semaphore: Arc<Semaphore>,
 }
 
 impl Default for HoldCacheStore {
@@ -229,26 +313,47 @@ impl HoldCacheStore {
         Self {
             state: RwLock::new(StoreState {
                 entries: HashMap::new(),
-                inflight_refreshes: HashSet::new(),
+                inflight_refreshes: HashMap::new(),
                 max_get_entries: DEFAULT_MAX_GET_ENTRIES,
                 max_options_entries: max_options_entries.max(1),
                 next_seq: 0,
             }),
+            refresh_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_REFRESHES)),
         }
     }
 
-    /// Marks `key` as having an in-flight background refresh so slow upstream requests do not
-    /// stampede duplicate refreshes for the same cache key.
-    pub fn try_begin_refresh(self: &Arc<Self>, key: &HoldCacheKey) -> Option<RefreshGuard> {
-        let mut guard = self.state.write().ok()?;
-        if guard.inflight_refreshes.insert(key.clone()) {
-            Some(RefreshGuard {
-                store: Arc::clone(self),
-                key: key.clone(),
-            })
-        } else {
-            None
+    /// Joins an existing in-flight refresh for `key` if one is running, or begins a new one
+    /// bounded by `refresh_semaphore`.
+    pub fn begin_or_join_refresh(self: &Arc<Self>, key: &HoldCacheKey) -> RefreshRole {
+        let Ok(mut guard) = self.state.write() else {
+            return RefreshRole::Saturated;
+        };
+        if let Some(tx) = guard.inflight_refreshes.get(key) {
+            return RefreshRole::Follower(tx.subscribe());
         }
+        let Ok(permit) = Arc::clone(&self.refresh_semaphore).try_acquire_owned() else {
+            return RefreshRole::Saturated;
+        };
+        let (tx, _rx) = watch::channel(None);
+        let tx = Arc::new(tx);
+        guard
+            .inflight_refreshes
+            .insert(key.clone(), Arc::clone(&tx));
+        RefreshRole::Leader(Box::new(RefreshGuard {
+            store: Arc::clone(self),
+            key: key.clone(),
+            tx: Some(tx),
+            _permit: permit,
+        }))
+    }
+
+    /// Subscribes to an already-in-flight refresh for `key` without starting a new one.
+    pub fn subscribe_refresh(
+        &self,
+        key: &HoldCacheKey,
+    ) -> Option<watch::Receiver<Option<RefreshOutcome>>> {
+        let guard = self.state.read().ok()?;
+        guard.inflight_refreshes.get(key).map(|tx| tx.subscribe())
     }
 
     pub fn get_fresh(&self, key: &HoldCacheKey, max_age: Duration) -> Option<CachedResponse> {
@@ -467,6 +572,35 @@ mod tests {
                 .is_none()
         );
 
+        // Host and X-Forwarded-Host must isolate OPTIONS preflight entries across tenants.
+        let mut host_a = h2.clone();
+        host_a.insert(HOST, HeaderValue::from_static("tenant-a.example"));
+        let mut host_b = h2.clone();
+        host_b.insert(HOST, HeaderValue::from_static("tenant-b.example"));
+        assert_ne!(
+            HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &host_a)
+                .unwrap(),
+            HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &host_b)
+                .unwrap()
+        );
+
+        let mut xfh_a = host_a.clone();
+        xfh_a.insert(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("edge-a.example"),
+        );
+        let mut xfh_b = host_a.clone();
+        xfh_b.insert(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("edge-b.example"),
+        );
+        assert_ne!(
+            HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &xfh_a)
+                .unwrap(),
+            HoldCacheKey::for_request(&Method::OPTIONS, "/.well-known/t3/environment", &xfh_b)
+                .unwrap()
+        );
+
         let get_key =
             HoldCacheKey::for_request(&Method::GET, "/.well-known/t3/environment", &h1).unwrap();
         assert_ne!(k1, get_key);
@@ -527,6 +661,51 @@ mod tests {
             HoldCacheKey::for_request(&Method::GET, "/.well-known/t3/environment", &h_cookie)
                 .is_none()
         );
+
+        // Forwarding proto/port isolate keys; RFC 7239 Forwarded and custom credential headers bypass.
+        let mut h_proto = h_good.clone();
+        h_proto.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https"),
+        );
+        assert_ne!(
+            k_good,
+            HoldCacheKey::for_request(&Method::GET, "/.well-known/t3/environment", &h_proto)
+                .unwrap()
+        );
+
+        let mut h_port = h_good.clone();
+        h_port.insert(
+            HeaderName::from_static("x-forwarded-port"),
+            HeaderValue::from_static("8443"),
+        );
+        assert_ne!(
+            k_good,
+            HoldCacheKey::for_request(&Method::GET, "/.well-known/t3/environment", &h_port)
+                .unwrap()
+        );
+
+        for bypass_header in [
+            "forwarded",
+            "proxy-authorization",
+            "dpop",
+            "x-api-key",
+            "x-auth-token",
+            "x-access-token",
+            "x-csrf-token",
+            "x-xsrf-token",
+        ] {
+            let mut h_bypass = h_good.clone();
+            h_bypass.insert(
+                HeaderName::from_static(bypass_header),
+                HeaderValue::from_static("secret-or-forwarded"),
+            );
+            assert!(
+                HoldCacheKey::for_request(&Method::GET, "/.well-known/t3/environment", &h_bypass)
+                    .is_none(),
+                "header '{bypass_header}' must bypass hold cache"
+            );
+        }
     }
 
     #[test]
