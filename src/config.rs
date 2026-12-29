@@ -333,6 +333,11 @@ pub struct Config {
     /// Poll interval in milliseconds for `--handover-routes-url`.
     #[arg(long, env = "WS_RELAY_HANDOVER_ROUTES_POLL_MS", default_value_t = 500)]
     pub handover_routes_poll_ms: u64,
+
+    /// Strip incoming `X-Forwarded-For` and `Forwarded` headers and do not append
+    /// `X-Forwarded-For` on proxied HTTP requests, ticket-mint remints, and WebSocket upgrades.
+    #[arg(long, env = "WS_RELAY_OMIT_FORWARDED_FOR", default_value_t = false)]
+    pub omit_forwarded_for: bool,
 }
 
 /// Parsed upstream connection details.
@@ -548,6 +553,7 @@ pub struct RuntimeConfig {
     pub handover_routes_url: Option<String>,
     pub handover_routes_poll_interval: Duration,
     pub handover_router: std::sync::Arc<crate::handover_routes::HandoverRouter>,
+    pub omit_forwarded_for: bool,
 }
 
 impl RuntimeConfig {
@@ -815,6 +821,7 @@ impl RuntimeConfig {
             handover_routes_url,
             handover_routes_poll_interval,
             handover_router,
+            omit_forwarded_for: cfg.omit_forwarded_for,
         })
     }
 }
@@ -925,6 +932,20 @@ mod tests {
         assert_eq!(ws_target.port, 80);
         assert_eq!(ws_target.authority, "example.com");
         assert_eq!(ws_target.ws_scheme, "ws");
+    }
+
+    #[test]
+    fn omit_forwarded_for_defaults_false_and_parses_flag() {
+        let base = ["ws-relay", "--upstream", "http://127.0.0.1:3773"];
+
+        let default_cfg = RuntimeConfig::from_config(&Config::parse_from(base)).unwrap();
+        assert!(!default_cfg.omit_forwarded_for);
+
+        let enabled_cfg = RuntimeConfig::from_config(&Config::parse_from(
+            base.into_iter().chain(["--omit-forwarded-for"]),
+        ))
+        .unwrap();
+        assert!(enabled_cfg.omit_forwarded_for);
     }
 
     #[test]

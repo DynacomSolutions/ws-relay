@@ -81,6 +81,7 @@ Every CLI flag also accepts an environment variable:
 | `--hold-cache-max-age-secs` | `WS_RELAY_HOLD_CACHE_MAX_AGE_SECS` | `300` | Maximum age in seconds of a cached hold-window response |
 | `--hold-cache-max-response-bytes` | `WS_RELAY_HOLD_CACHE_MAX_RESPONSE_BYTES` | `65536` | Maximum response body bytes cached for `--hold-cache-path` |
 | `--hold-cache-max-options-entries` | `WS_RELAY_HOLD_CACHE_MAX_OPTIONS_ENTRIES` | `256` | Maximum cached `OPTIONS` CORS preflight variants retained in memory |
+| `--omit-forwarded-for` | `WS_RELAY_OMIT_FORWARDED_FOR` | `false` | Strip incoming `X-Forwarded-For` and `Forwarded` headers and do not append `X-Forwarded-For` on proxied HTTP requests, ticket-mint remints, and WebSocket upgrades |
 
 ### Frame matcher syntax
 

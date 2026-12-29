@@ -504,7 +504,12 @@ async fn proxy_http_streaming(
         .headers
         .get(HOST)
         .is_some_and(|v| !v.as_bytes().iter().all(|b| b.is_ascii_whitespace()));
-    sanitize_request_headers(&mut parts.headers, &initial_target.authority, peer_addr);
+    sanitize_request_headers(
+        &mut parts.headers,
+        &initial_target.authority,
+        peer_addr,
+        config.omit_forwarded_for,
+    );
 
     let path_and_query = parts
         .uri
@@ -660,6 +665,46 @@ impl std::fmt::Display for RemintError {
     }
 }
 
+fn build_remint_request(
+    target: &UpstreamTarget,
+    credential: &MintCredential,
+    omit_forwarded_for: bool,
+) -> Result<Request<Full<Bytes>>, RemintError> {
+    let mut req_builder = Request::builder()
+        .method(Method::POST)
+        .uri(credential.mint_uri.as_str())
+        .header(http::header::ACCEPT_ENCODING, "identity")
+        .header(http::header::CONNECTION, "close");
+
+    if let Some(ref host) = credential.host {
+        req_builder = req_builder.header(HOST, host.clone());
+    } else if let Ok(host_val) = HeaderValue::from_str(&target.authority) {
+        req_builder = req_builder.header(HOST, host_val);
+    }
+    if let Some(ref xfh) = credential.x_forwarded_host {
+        req_builder = req_builder.header("x-forwarded-host", xfh.clone());
+    }
+    if !omit_forwarded_for && let Some(ref xff) = credential.x_forwarded_for {
+        req_builder = req_builder.header("x-forwarded-for", xff.clone());
+    }
+    if let Some(ref origin) = credential.origin {
+        req_builder = req_builder.header(ORIGIN, origin.clone());
+    }
+    if let Some(ref ct) = credential.content_type {
+        req_builder = req_builder.header(CONTENT_TYPE, ct.clone());
+    }
+    if let Some(ref auth) = credential.authorization {
+        req_builder = req_builder.header(AUTHORIZATION, auth.clone());
+    }
+    if let Some(ref cookie) = credential.cookie {
+        req_builder = req_builder.header(COOKIE, cookie.clone());
+    }
+
+    req_builder
+        .body(Full::new(credential.request_body.clone()))
+        .map_err(|err| RemintError::NonRetryable(format!("failed to build mint request: {err}")))
+}
+
 /// Calls the configured upstream mint endpoint once using the stored session credential to obtain
 /// a fresh short-lived WebSocket ticket against the exact resolved `target` that the WebSocket
 /// upgrade will connect to. Never logs credentials or ticket values.
@@ -682,39 +727,7 @@ pub async fn remint_ws_ticket_once(
         let _ = conn.await;
     });
 
-    let mut req_builder = Request::builder()
-        .method(Method::POST)
-        .uri(credential.mint_uri.as_str())
-        .header(http::header::ACCEPT_ENCODING, "identity")
-        .header(http::header::CONNECTION, "close");
-
-    if let Some(ref host) = credential.host {
-        req_builder = req_builder.header(HOST, host.clone());
-    } else if let Ok(host_val) = HeaderValue::from_str(&target.authority) {
-        req_builder = req_builder.header(HOST, host_val);
-    }
-    if let Some(ref xfh) = credential.x_forwarded_host {
-        req_builder = req_builder.header("x-forwarded-host", xfh.clone());
-    }
-    if let Some(ref xff) = credential.x_forwarded_for {
-        req_builder = req_builder.header("x-forwarded-for", xff.clone());
-    }
-    if let Some(ref origin) = credential.origin {
-        req_builder = req_builder.header(ORIGIN, origin.clone());
-    }
-    if let Some(ref ct) = credential.content_type {
-        req_builder = req_builder.header(CONTENT_TYPE, ct.clone());
-    }
-    if let Some(ref auth) = credential.authorization {
-        req_builder = req_builder.header(AUTHORIZATION, auth.clone());
-    }
-    if let Some(ref cookie) = credential.cookie {
-        req_builder = req_builder.header(COOKIE, cookie.clone());
-    }
-
-    let req = req_builder
-        .body(Full::new(credential.request_body.clone()))
-        .map_err(|err| RemintError::NonRetryable(format!("failed to build mint request: {err}")))?;
+    let req = build_remint_request(target, credential, config.omit_forwarded_for)?;
 
     let resp = sender
         .send_request(req)
@@ -838,8 +851,12 @@ async fn proxy_ws_ticket_mint_http(
         }
     };
 
-    let credential =
-        MintCredential::from_http_request(&parts.uri, &parts.headers, body_bytes.clone());
+    let credential = MintCredential::from_http_request_with_options(
+        &parts.uri,
+        &parts.headers,
+        body_bytes.clone(),
+        config.omit_forwarded_for,
+    );
 
     let deadline = Instant::now() + config.reconnect_timeout;
     let (mut sender, target) = match connect_http_upstream_fresh_for(
@@ -2211,6 +2228,7 @@ fn sanitize_request_headers(
     headers: &mut http::HeaderMap,
     upstream_authority: &str,
     peer_addr: SocketAddr,
+    omit_forwarded_for: bool,
 ) {
     strip_hop_by_hop_headers(headers);
 
@@ -2232,9 +2250,14 @@ fn sanitize_request_headers(
     }
 
     let xff_name = HeaderName::from_static("x-forwarded-for");
-    let new_xff = format_forwarded_for(headers, peer_addr);
-    if let Ok(val) = HeaderValue::from_str(&new_xff) {
-        headers.insert(xff_name, val);
+    if omit_forwarded_for {
+        headers.remove(&xff_name);
+        headers.remove(http::header::FORWARDED);
+    } else {
+        let new_xff = format_forwarded_for(headers, peer_addr);
+        if let Ok(val) = HeaderValue::from_str(&new_xff) {
+            headers.insert(xff_name, val);
+        }
     }
 }
 
@@ -2314,6 +2337,7 @@ mod tests {
             &mut headers,
             "t3-hq0.t3-cluster.svc.cluster.local:3773",
             test_peer(),
+            false,
         );
 
         assert_eq!(headers.get(HOST).unwrap(), "t3.hq0.dynacom.dev");
@@ -2344,6 +2368,7 @@ mod tests {
             &mut headers,
             "t3-hq0.t3-cluster.svc.cluster.local:3773",
             test_peer(),
+            false,
         );
 
         assert_eq!(headers.get(HOST).unwrap(), "t3.hq0.dynacom.dev");
@@ -2357,6 +2382,7 @@ mod tests {
             &mut absent,
             "t3-hq0.t3-cluster.svc.cluster.local:3773",
             test_peer(),
+            false,
         );
         assert_eq!(
             absent.get(HOST).unwrap(),
@@ -2370,6 +2396,7 @@ mod tests {
             &mut empty,
             "t3-hq0.t3-cluster.svc.cluster.local:3773",
             test_peer(),
+            false,
         );
         assert_eq!(
             empty.get(HOST).unwrap(),
@@ -2592,6 +2619,7 @@ mod tests {
             &mut headers,
             "t3-hq0.t3-cluster.svc.cluster.local:3773",
             test_peer(),
+            false,
         );
 
         let vals: Vec<&str> = headers
@@ -2600,6 +2628,94 @@ mod tests {
             .map(|v| v.to_str().unwrap())
             .collect();
         assert_eq!(vals, vec!["6.6.6.6, 203.0.113.9, 10.0.0.5"]);
+    }
+
+    #[test]
+    fn sanitize_preserves_forwarded_when_omit_disabled() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("app.example.com"));
+        headers.insert(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=203.0.113.9;proto=https"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+
+        sanitize_request_headers(&mut headers, "127.0.0.1:3000", test_peer(), false);
+
+        assert_eq!(
+            headers.get(http::header::FORWARDED).unwrap(),
+            "for=203.0.113.9;proto=https"
+        );
+        assert_eq!(
+            headers.get("x-forwarded-for").unwrap(),
+            "203.0.113.9, 10.0.0.5"
+        );
+    }
+
+    #[test]
+    fn sanitize_omits_forwarded_for_and_forwarded_when_enabled() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("app.example.com"));
+        headers.append(
+            HeaderName::from_bytes(b"X-Forwarded-For").unwrap(),
+            HeaderValue::from_static("6.6.6.6"),
+        );
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        headers.append(
+            HeaderName::from_bytes(b"Forwarded").unwrap(),
+            HeaderValue::from_static("for=6.6.6.6"),
+        );
+        headers.append(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=203.0.113.9;proto=https"),
+        );
+
+        sanitize_request_headers(&mut headers, "127.0.0.1:3000", test_peer(), true);
+
+        assert!(headers.get("x-forwarded-for").is_none());
+        assert!(headers.get(http::header::FORWARDED).is_none());
+        assert_eq!(headers.get(HOST).unwrap(), "app.example.com");
+        assert_eq!(headers.get("x-forwarded-host").unwrap(), "app.example.com");
+    }
+
+    #[test]
+    fn build_remint_request_respects_omit_forwarded_for() {
+        let target = UpstreamTarget::parse("http://127.0.0.1:3000").unwrap();
+        let uri: http::Uri = "/api/auth/websocket-ticket/rpc".parse().unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("app.example.com"));
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-token"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        headers.insert(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=203.0.113.9"),
+        );
+
+        let cred = MintCredential::from_http_request(&uri, &headers, Bytes::new()).unwrap();
+
+        let default_req = build_remint_request(&target, &cred, false).unwrap();
+        assert_eq!(
+            default_req.headers().get("x-forwarded-for").unwrap(),
+            "203.0.113.9"
+        );
+        assert!(default_req.headers().get(http::header::FORWARDED).is_none());
+
+        let omitted_req = build_remint_request(&target, &cred, true).unwrap();
+        assert!(omitted_req.headers().get("x-forwarded-for").is_none());
+        assert!(omitted_req.headers().get(http::header::FORWARDED).is_none());
+        assert_eq!(omitted_req.headers().get(HOST).unwrap(), "app.example.com");
     }
 
     #[test]

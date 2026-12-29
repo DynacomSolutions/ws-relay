@@ -312,7 +312,8 @@ pub async fn handle_websocket_upgrade(
         .handover_router
         .resolve_for_thread(thread_id.as_deref());
     let ws_uri = target.ws_uri(path_and_query);
-    let forwarded_headers = collect_forwarded_ws_headers(req.headers(), peer_addr);
+    let forwarded_headers =
+        collect_forwarded_ws_headers(req.headers(), peer_addr, config.omit_forwarded_for);
 
     let mut spec = UpstreamConnectSpec {
         socket_addr: target.socket_addr_string(),
@@ -430,6 +431,7 @@ pub async fn handle_websocket_upgrade(
 fn collect_forwarded_ws_headers(
     headers: &http::HeaderMap,
     peer_addr: SocketAddr,
+    omit_forwarded_for: bool,
 ) -> Vec<(HeaderName, HeaderValue)> {
     let mut out = Vec::new();
     let mut has_xfh = false;
@@ -457,7 +459,8 @@ fn collect_forwarded_ws_headers(
                 | "te"
                 | "trailers"
                 | "x-forwarded-for"
-        ) {
+        ) || (omit_forwarded_for && lower == "forwarded")
+        {
             continue;
         }
         if lower == "x-forwarded-host" {
@@ -479,9 +482,11 @@ fn collect_forwarded_ws_headers(
         out.push((HOST, host_val));
     }
 
-    let xff_val = crate::http_proxy::format_forwarded_for(headers, peer_addr);
-    if let Ok(hv) = HeaderValue::from_str(&xff_val) {
-        out.push((HeaderName::from_static("x-forwarded-for"), hv));
+    if !omit_forwarded_for {
+        let xff_val = crate::http_proxy::format_forwarded_for(headers, peer_addr);
+        if let Ok(hv) = HeaderValue::from_str(&xff_val) {
+            out.push((HeaderName::from_static("x-forwarded-for"), hv));
+        }
     }
 
     out
@@ -2679,7 +2684,7 @@ mod tests {
             HeaderValue::from_static("Bearer tok-1"),
         );
 
-        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer());
+        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer(), false);
         let spec = UpstreamConnectSpec {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
@@ -2718,7 +2723,7 @@ mod tests {
             HeaderValue::from_static("edge.dynacom.dev"),
         );
 
-        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer());
+        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer(), false);
         let spec = UpstreamConnectSpec {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
@@ -2737,7 +2742,7 @@ mod tests {
     #[test]
     fn ws_request_falls_back_to_upstream_authority_when_host_absent() {
         let incoming = http::HeaderMap::new();
-        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer());
+        let forwarded = collect_forwarded_ws_headers(&incoming, test_peer(), false);
         let spec = UpstreamConnectSpec {
             socket_addr: "127.0.0.1:3773".to_string(),
             ws_uri: "ws://t3-hq0.t3-cluster.svc.cluster.local:3773/ws".to_string(),
@@ -3442,13 +3447,82 @@ mod tests {
         );
         let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
 
-        let forwarded = collect_forwarded_ws_headers(&headers, peer);
+        let forwarded = collect_forwarded_ws_headers(&headers, peer, false);
         let xff_vals: Vec<&str> = forwarded
             .iter()
             .filter(|(k, _)| k.as_str() == "x-forwarded-for")
             .map(|(_, v)| v.to_str().unwrap())
             .collect();
         assert_eq!(xff_vals, vec!["6.6.6.6, 203.0.113.9, 10.0.0.5"]);
+    }
+
+    #[test]
+    fn collect_forwarded_ws_headers_preserves_forwarded_when_omit_disabled() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("app.example.com"));
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        headers.insert(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=203.0.113.9;proto=https"),
+        );
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+
+        let forwarded = collect_forwarded_ws_headers(&headers, peer, false);
+        let xff_vals: Vec<&str> = forwarded
+            .iter()
+            .filter(|(k, _)| k.as_str() == "x-forwarded-for")
+            .map(|(_, v)| v.to_str().unwrap())
+            .collect();
+        let fwd_vals: Vec<&str> = forwarded
+            .iter()
+            .filter(|(k, _)| k.as_str() == "forwarded")
+            .map(|(_, v)| v.to_str().unwrap())
+            .collect();
+        assert_eq!(xff_vals, vec!["203.0.113.9, 10.0.0.5"]);
+        assert_eq!(fwd_vals, vec!["for=203.0.113.9;proto=https"]);
+    }
+
+    #[test]
+    fn collect_forwarded_ws_headers_omits_xff_and_forwarded_when_enabled() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("app.example.com"));
+        headers.append(
+            HeaderName::from_bytes(b"X-Forwarded-For").unwrap(),
+            HeaderValue::from_static("6.6.6.6"),
+        );
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        headers.append(
+            HeaderName::from_bytes(b"Forwarded").unwrap(),
+            HeaderValue::from_static("for=6.6.6.6"),
+        );
+        headers.append(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=203.0.113.9;proto=https"),
+        );
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+
+        let forwarded = collect_forwarded_ws_headers(&headers, peer, true);
+        assert!(
+            forwarded
+                .iter()
+                .all(|(k, _)| k.as_str() != "x-forwarded-for" && k.as_str() != "forwarded")
+        );
+        assert!(
+            forwarded
+                .iter()
+                .any(|(k, v)| k.as_str() == "x-forwarded-host" && v == "app.example.com")
+        );
+        assert!(
+            forwarded
+                .iter()
+                .any(|(k, v)| k == HOST && v == "app.example.com")
+        );
     }
 
     #[test]
