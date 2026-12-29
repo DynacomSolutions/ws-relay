@@ -61,6 +61,20 @@ impl MintCredential {
         headers: &HeaderMap,
         request_body: Bytes,
     ) -> Option<Self> {
+        Self::from_http_request_with_options(uri, headers, request_body, false)
+    }
+
+    /// Captures reusable mint credentials from an HTTP POST request, optionally omitting
+    /// `X-Forwarded-For` from the stored credential.
+    ///
+    /// Returns `None` if the request is DPoP-bound or carries neither a `Bearer` token nor a
+    /// non-empty `Cookie` header.
+    pub fn from_http_request_with_options(
+        uri: &http::Uri,
+        headers: &HeaderMap,
+        request_body: Bytes,
+        omit_forwarded_for: bool,
+    ) -> Option<Self> {
         if has_dpop_headers(headers) {
             return None;
         }
@@ -82,7 +96,11 @@ impl MintCredential {
                 headers,
                 &HeaderName::from_static("x-forwarded-host"),
             ),
-            x_forwarded_for: non_blank_header(headers, &HeaderName::from_static("x-forwarded-for")),
+            x_forwarded_for: if omit_forwarded_for {
+                None
+            } else {
+                non_blank_header(headers, &HeaderName::from_static("x-forwarded-for"))
+            },
             origin: non_blank_header(headers, &ORIGIN),
             content_type: non_blank_header(headers, &CONTENT_TYPE),
             authorization,
@@ -530,6 +548,43 @@ mod tests {
 
         // Missing auth/cookie returns None.
         assert!(MintCredential::from_http_request(&uri, &HeaderMap::new(), Bytes::new()).is_none());
+    }
+
+    #[test]
+    fn mint_credential_omits_x_forwarded_for_when_configured() {
+        let uri: http::Uri = "/api/auth/websocket-ticket/rpc".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret-tok"));
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("app.example.com"),
+        );
+        headers.insert(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=203.0.113.9"),
+        );
+
+        let captured =
+            MintCredential::from_http_request_with_options(&uri, &headers, Bytes::new(), false)
+                .unwrap();
+        assert_eq!(captured.x_forwarded_for.as_ref().unwrap(), "203.0.113.9");
+        assert_eq!(
+            captured.x_forwarded_host.as_ref().unwrap(),
+            "app.example.com"
+        );
+
+        let omitted =
+            MintCredential::from_http_request_with_options(&uri, &headers, Bytes::new(), true)
+                .unwrap();
+        assert!(omitted.x_forwarded_for.is_none());
+        assert_eq!(
+            omitted.x_forwarded_host.as_ref().unwrap(),
+            "app.example.com"
+        );
     }
 
     #[test]
